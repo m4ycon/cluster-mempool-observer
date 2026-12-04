@@ -1,7 +1,7 @@
 import type { ClusterRef } from '../types/events';
 import { clusterTxCount } from './clusterChunks';
 import { type ColorScale, ColorTiers } from './colorTiers';
-import { NumberFormat } from './format';
+import { FEERATE_DECIMALS, NumberFormat } from './format';
 
 export type ClusterMetric = 'vsize' | 'fee' | 'feerate' | 'txs';
 
@@ -52,7 +52,7 @@ function top(
 const STEP: Record<ClusterMetric, number> = {
   vsize: 1,
   fee: 1,
-  feerate: 0.1, // rendered with one decimal
+  feerate: 10 ** -FEERATE_DECIMALS,
   txs: 1,
 };
 
@@ -105,7 +105,7 @@ function colorAt(
 
 function fmtBound(colorMetric: ClusterMetric, v: number): string {
   if (colorMetric === 'fee') return NumberFormat.grouped(Math.round(v));
-  if (colorMetric === 'feerate') return v.toFixed(1); // small magnitude
+  if (colorMetric === 'feerate') return NumberFormat.feerate(v);
   return String(Math.round(v));
 }
 
@@ -150,7 +150,9 @@ function legendRanges(
 
 /** Formats a metric value for an on-mark label (SIZE-BY value). */
 function markLabel(v: number, metric: ClusterMetric): string {
-  return metric === 'feerate' ? v.toFixed(1) : NumberFormat.compact(v);
+  return metric === 'feerate'
+    ? NumberFormat.feerate(v)
+    : NumberFormat.compact(v);
 }
 
 /**

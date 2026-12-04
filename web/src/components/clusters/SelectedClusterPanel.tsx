@@ -63,10 +63,11 @@ export function SelectedClusterPanel({
               <Term term="fee-rate">FEE-RATE</Term>
             </div>
             <div className="mt-1 text-lg text-orange">
-              {(cluster.total_vsize
-                ? cluster.total_fee / cluster.total_vsize
-                : 0
-              ).toFixed(1)}{' '}
+              {NumberFormat.feerate(
+                cluster.total_vsize
+                  ? cluster.total_fee / cluster.total_vsize
+                  : 0,
+              )}{' '}
               <span className="text-xs text-dim">s/vB</span>
             </div>
           </div>

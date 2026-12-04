@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { chunkColors } from '../lib/chunkPalette';
 import { chunkFeerate, chunkIndexByTxid } from '../lib/clusterChunks';
+import { NumberFormat } from '../lib/format';
 import type {
   ClusterChunkRef,
   ClusterRef,
@@ -41,7 +42,7 @@ export function useChunkView(
   );
 
   const feerateLabels = useMemo(
-    () => (chunks ?? []).map((c) => chunkFeerate(c).toFixed(1)),
+    () => (chunks ?? []).map((c) => NumberFormat.feerate(chunkFeerate(c))),
     [chunks],
   );
 

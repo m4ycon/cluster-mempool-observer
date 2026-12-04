@@ -23,6 +23,13 @@ function percent(share: number): string {
   return `${(share * 100).toLocaleString(DISPLAY_LOCALE, { maximumSignificantDigits: 3 })}%`;
 }
 
+export const FEERATE_DECIMALS = 2;
+
+/** A sat/vB fee-rate, e.g. `12.34`. */
+function feerate(satPerVb: number): string {
+  return satPerVb.toFixed(FEERATE_DECIMALS);
+}
+
 /** Wall-clock timestamp, e.g. `2026-08-25 14:00:03`. */
 function at(iso: string): string {
   return dayjs(iso).format('YYYY-MM-DD HH:mm:ss');
@@ -51,6 +58,7 @@ export const NumberFormat = {
   grouped,
   compact,
   percent,
+  feerate,
 };
 
 /** Theme-grouped time-format helpers, for an ISO timestamp string. */

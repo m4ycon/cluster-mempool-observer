@@ -170,15 +170,14 @@ describe('histogramLayout', () => {
   });
 
   it('counts a value at its displayed (rounded) position, not its raw one', () => {
-    // feerate STEP is 0.1: a raw 2.99 displays as "3.0" (ClusterMetrics.markLabel
-    // toFixed(1)s it), so it must be counted -- and land in the tooltip's range
-    // label -- as a 3.0, in the bin starting at 3.0, not silently in the 2.x bin
-    // its raw float would occupy. Domain [2, 4.1] with a 2 bin hint ->
-    // thresholds at 3 and 4.
+    // feerate STEP is 0.01: a raw 2.999 displays as "3.00", so it must be
+    // counted -- and land in the tooltip's range label -- as a 3.00, in the bin
+    // starting at 3, not silently in the 2.x bin its raw float would occupy.
+    // Domain [2, 4.01] with a 2 bin hint -> thresholds at 3 and 4.
     const clusters = [
-      cluster({ id: 1, total_vsize: 100, total_fee: 200 }), // feerate 2.0
-      cluster({ id: 2, total_vsize: 100, total_fee: 299 }), // feerate 2.99 -> displays 3.0
-      cluster({ id: 3, total_vsize: 100, total_fee: 400 }), // feerate 4.0
+      cluster({ id: 1, total_vsize: 1000, total_fee: 2000 }), // feerate 2.000
+      cluster({ id: 2, total_vsize: 1000, total_fee: 2999 }), // feerate 2.999 -> displays 3.00
+      cluster({ id: 3, total_vsize: 1000, total_fee: 4000 }), // feerate 4.000
     ];
     const layout = histogramLayout(clusters, 'feerate', 2);
 
@@ -191,7 +190,7 @@ describe('histogramLayout', () => {
     expect(bin3.lo).toBe(4);
 
     expect(bin1.count).toBe(1);
-    expect(bin2.count).toBe(1); // the 2.99 -> 3.0 cluster
+    expect(bin2.count).toBe(1); // the 2.999 -> 3.00 cluster
     expect(bin3.count).toBe(1);
   });
 
@@ -226,10 +225,10 @@ describe('histogramLayout', () => {
   });
 
   it('keeps two adjacent feerates apart despite float error in the span', () => {
-    // (0.5 + 0.1 - 0.4) / 0.1 is just under 2 in floating point.
+    // (0.06 + 0.01 - 0.05) / 0.01 is just under 2 in floating point.
     const clusters = [
-      cluster({ id: 1, total_vsize: 100, total_fee: 40 }), // feerate 0.4
-      cluster({ id: 2, total_vsize: 100, total_fee: 50 }), // feerate 0.5
+      cluster({ id: 1, total_vsize: 100, total_fee: 5 }), // feerate 0.05
+      cluster({ id: 2, total_vsize: 100, total_fee: 6 }), // feerate 0.06
     ];
     const layout = histogramLayout(clusters, 'feerate', 40);
 
@@ -238,20 +237,20 @@ describe('histogramLayout', () => {
   });
 
   it('clamps the bin count so no bin renders narrower than one display step', () => {
-    // Feerate span of only 0.5 with a requested 40 bins would, unclamped,
-    // produce bins far thinner than STEP (0.1): every raw value rounds onto
+    // Feerate span of only 0.05 with a requested 40 bins would, unclamped,
+    // produce bins far thinner than STEP (0.01): every raw value rounds onto
     // the display grid, so most of those thin bins can never hold anything
     // and render as noise. The effective bin count must be clamped so every
     // bin spans at least one step.
-    const clusters = [200, 210, 220, 230, 240, 250].map((fee, i) =>
-      cluster({ id: i + 1, total_vsize: 100, total_fee: fee }),
-    ); // feerates 2.0, 2.1, 2.2, 2.3, 2.4, 2.5
+    const clusters = [2000, 2010, 2020, 2030, 2040, 2050].map((fee, i) =>
+      cluster({ id: i + 1, total_vsize: 1000, total_fee: fee }),
+    ); // feerates 2.00, 2.01, 2.02, 2.03, 2.04, 2.05
 
     const layout = histogramLayout(clusters, 'feerate', 40);
 
     expect(layout.bars.length).toBeLessThanOrEqual(6);
     for (const b of layout.bars) {
-      expect(b.hi - b.lo).toBeGreaterThanOrEqual(0.1 - 1e-9);
+      expect(b.hi - b.lo).toBeGreaterThanOrEqual(0.01 - 1e-9);
     }
     const total = layout.bars.reduce((sum, b) => sum + b.count, 0);
     expect(total).toBe(clusters.length);

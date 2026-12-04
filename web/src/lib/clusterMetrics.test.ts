@@ -163,23 +163,24 @@ describe('ClusterMetrics colour/legend agreement', () => {
   });
 
   it('drops tiers whose bounds the legend cannot tell apart', () => {
-    // Feerates packed inside a tenth: 6 raw tiers would print the same bound
-    // several times, so the scale shrinks to what the labels can distinguish.
-    const vals = [2.71, 2.72, 2.735, 2.74, 2.75, 2.76, 2.78, 2.79];
+    // Feerates packed inside a hundredth: 6 raw tiers would print the same
+    // bound several times, so the scale shrinks to what the labels can
+    // distinguish.
+    const vals = [2.711, 2.712, 2.7135, 2.714, 2.715, 2.716, 2.717, 2.719];
     const scale = ClusterMetrics.scaleFor('feerate', vals);
     expect(scale.colors).toHaveLength(1);
     // Honest about the span rather than inventing ranges nothing falls into.
     expect(ClusterMetrics.legendRanges('feerate', vals, scale)).toEqual([
-      '2.7-2.8',
+      '2.71-2.72',
     ]);
   });
 
   it('paints a mark with a tier whose label covers its displayed feerate', () => {
-    // Real report: a cluster of 2 txs, 293 vB, 1,623 sats -> 5.539 s/vB, which
-    // the UI shows as "5.5". A break snaps to 5.5, and because colorAt compares
-    // the raw 5.539 (> 5.5) it drops into the tier above, whose legend floor is
-    // "5.6". The mark reads 5.5 but wears the 5.6+ colour.
-    const vals = [1, 2, 3, 5.44, 5.48, 1623 / 293, 7.5, 9, 14];
+    // A cluster of 293 vB and 1,621 sats pays 5.5324 s/vB, shown as "5.53". A
+    // break snaps to 5.53; were colorAt to compare the raw 5.5324 (> 5.53), the
+    // mark would drop into the tier above, whose legend floor is "5.54", and
+    // read 5.53 while wearing the 5.54+ colour.
+    const vals = [1, 2, 3, 5.44, 5.48, 1621 / 293, 7.5, 9, 14];
     const scale = ClusterMetrics.scaleFor('feerate', vals);
     const labels = ClusterMetrics.legendRanges('feerate', vals, scale);
     for (const v of vals) {
@@ -237,17 +238,17 @@ describe('ClusterMetrics.top', () => {
 describe('ClusterMetrics.legendRanges', () => {
   // n <= tiers (6) → jenks falls back to interpolated quantile, so these are
   // stable regardless of the default ColorTiers.DEFAULT_METHOD.
-  it('formats feerate bounds with one decimal (one label per tier)', () => {
+  it('formats feerate bounds with two decimals (one label per tier)', () => {
     // quantile breaks of [0,6,12,18,24,30] = 5 / 10 / 15 / 20 / 25
     expect(
       ClusterMetrics.legendRanges('feerate', [0, 6, 12, 18, 24, 30]),
     ).toEqual([
-      '<=5.0',
-      '5.1-10.0',
-      '10.1-15.0',
-      '15.1-20.0',
-      '20.1-25.0',
-      '>25.0',
+      '<=5.00',
+      '5.01-10.00',
+      '10.01-15.00',
+      '15.01-20.00',
+      '20.01-25.00',
+      '>25.00',
     ]);
   });
 
@@ -293,12 +294,12 @@ describe('ClusterMetrics.legendRanges', () => {
   });
 
   it('names the single value of a one-step-wide tier', () => {
-    // Tier 1 spans (2.7, 2.8]: at one decimal that is the lone value 2.8.
-    const scale = { colors: ['a', 'b', 'c'], breaks: [2.7, 2.8] };
+    // Tier 1 spans (2.70, 2.71]: at two decimals that is the lone value 2.71.
+    const scale = { colors: ['a', 'b', 'c'], breaks: [2.7, 2.71] };
     expect(ClusterMetrics.legendRanges('feerate', [], scale)).toEqual([
-      '<=2.7',
-      '2.8',
-      '>2.8',
+      '<=2.70',
+      '2.71',
+      '>2.71',
     ]);
   });
 });
@@ -306,12 +307,12 @@ describe('ClusterMetrics.legendRanges', () => {
 describe('ClusterMetrics.binRangeLabel', () => {
   it("nudges a bin's upper bound down by one display step", () => {
     // Adjacent bins must not print the same boundary value.
-    expect(ClusterMetrics.binRangeLabel('feerate', 2.0, 3.0)).toBe('2.0-2.9');
-    expect(ClusterMetrics.binRangeLabel('feerate', 3.0, 4.0)).toBe('3.0-3.9');
+    expect(ClusterMetrics.binRangeLabel('feerate', 2.0, 3.0)).toBe('2.00-2.99');
+    expect(ClusterMetrics.binRangeLabel('feerate', 3.0, 4.0)).toBe('3.00-3.99');
   });
 
   it('names the single value of a one-step-wide bin', () => {
-    expect(ClusterMetrics.binRangeLabel('feerate', 3.0, 3.1)).toBe('3.0');
+    expect(ClusterMetrics.binRangeLabel('feerate', 3.0, 3.01)).toBe('3.00');
   });
 
   it('still prints distinguishable bounds for a vsize-scale bin (no compaction)', () => {
@@ -329,9 +330,9 @@ describe('ClusterMetrics.binRangeLabel', () => {
 });
 
 describe('ClusterMetrics.markLabel', () => {
-  it('keeps one decimal for feerate regardless of magnitude', () => {
-    expect(ClusterMetrics.markLabel(12.44, 'feerate')).toBe('12.4');
-    expect(ClusterMetrics.markLabel(0, 'feerate')).toBe('0.0');
+  it('keeps two decimals for feerate regardless of magnitude', () => {
+    expect(ClusterMetrics.markLabel(12.444, 'feerate')).toBe('12.44');
+    expect(ClusterMetrics.markLabel(0, 'feerate')).toBe('0.00');
   });
 
   it('uses compact formatting for every other metric', () => {

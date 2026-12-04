@@ -37,7 +37,7 @@ function markTooltipLines(mark: FeerateChunkMark): string[] {
   return [
     `${mark.diff} chunk`,
     `${NumberFormat.grouped(mark.feeSats)} sats · ${NumberFormat.grouped(mark.weight)} WU`,
-    `${mark.satPerVb.toFixed(2)} sat/vB`,
+    `${NumberFormat.feerate(mark.satPerVb)} sat/vB`,
     WHO_HAS_IT[mark.diff],
   ];
 }
@@ -240,7 +240,7 @@ export function FeerateDiagramCurve({
                 // a dash, never a fake 0.0, since 0 is a real tail reading.
                 hovered.marginalSatPerVb === null
                   ? '-- sat/vB (marginal)'
-                  : `${hovered.marginalSatPerVb.toFixed(2)} sat/vB (marginal)`,
+                  : `${NumberFormat.feerate(hovered.marginalSatPerVb)} sat/vB (marginal)`,
               ]}
               plot={plot}
               gap={TOOLTIP_GAP}

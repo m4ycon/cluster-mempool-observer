@@ -53,7 +53,7 @@ const COLUMNS: readonly Column<ClusterRef, ClusterColumnKey>[] = [
     key: 'feerate',
     label: 'FEE-RATE (s/vB)',
     value: (c) => ClusterMetrics.value(c, 'feerate'),
-    text: (c) => ClusterMetrics.value(c, 'feerate').toFixed(1),
+    text: (c) => NumberFormat.feerate(ClusterMetrics.value(c, 'feerate')),
     align: 'right',
   },
   {

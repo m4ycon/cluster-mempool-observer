@@ -77,8 +77,8 @@ describe('ChunkStrip', () => {
 
   it('labels a wide enough bar with its fee-rate', () => {
     renderStrip();
-    expect(screen.getByText('10.0')).toBeInTheDocument();
-    expect(screen.getByText('5.0')).toBeInTheDocument();
+    expect(screen.getByText('10.00')).toBeInTheDocument();
+    expect(screen.getByText('5.00')).toBeInTheDocument();
   });
 
   it('renders nothing for a cluster without chunks', () => {
