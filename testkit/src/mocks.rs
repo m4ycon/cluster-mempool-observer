@@ -129,6 +129,7 @@ pub struct MockTransactionRetriever {
     not_found_for: Arc<Vec<String>>,
     invalid_for: Arc<Vec<String>>,
     entries_fetched: Arc<Mutex<Vec<String>>>,
+    batches_fetched: Arc<Mutex<Vec<String>>>,
     entry_fail_for: Arc<Vec<String>>,
     entry_not_found_for: Arc<Vec<String>>,
 }
@@ -150,8 +151,8 @@ impl MockTransactionRetriever {
         }
     }
 
-    /// Builds a retriever that returns `InvalidParams` for the given txids,
-    /// as the real one does for a txid that does not parse
+    /// Builds a retriever that returns `InvalidParams` from both fetches for
+    /// the given txids, as the real one does for a txid that does not parse
     pub fn invalid_for(txids: impl IntoIterator<Item = String>) -> Self {
         Self {
             invalid_for: Arc::new(txids.into_iter().collect()),
@@ -185,6 +186,12 @@ impl MockTransactionRetriever {
 
     pub fn entries_fetched(&self) -> Vec<String> {
         let mut ids = self.entries_fetched.lock().unwrap().clone();
+        ids.sort();
+        ids
+    }
+
+    pub fn batches_fetched(&self) -> Vec<String> {
+        let mut ids = self.batches_fetched.lock().unwrap().clone();
         ids.sort();
         ids
     }
@@ -227,7 +234,24 @@ impl TransactionRetriever for MockTransactionRetriever {
         if self.entry_fail_for.iter().any(|t| t == txid) {
             return Err(ObserverError::FailedToFetch(txid.to_string()));
         }
+        if self.invalid_for.iter().any(|t| t == txid) {
+            return Err(ObserverError::InvalidParams(txid.to_string()));
+        }
         Ok(MempoolEntryFixture::new(txid).build())
+    }
+
+    async fn get_raw_transaction_and_mempool_entry(
+        &self,
+        txid: &str,
+    ) -> (
+        Result<GetRawTransactionModel, ObserverError>,
+        Result<MempoolEntrySummary, ObserverError>,
+    ) {
+        self.batches_fetched.lock().unwrap().push(txid.to_string());
+        (
+            self.get_raw_transaction(txid).await,
+            self.get_mempool_entry(txid).await,
+        )
     }
 }
 

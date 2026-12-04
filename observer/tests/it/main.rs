@@ -7,4 +7,5 @@ mod getrawmempoolverbose;
 mod getrawtransaction;
 mod mempool_delta;
 mod metrics;
+mod rpc_batch;
 mod rpc_connections;

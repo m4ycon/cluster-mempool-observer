@@ -1,6 +1,8 @@
+use crate::clients::custom_corepc_client::Batch;
 use crate::clients::rpc_client::RpcClient;
 use crate::error::ObserverError;
 use corepc_client::bitcoin::Txid;
+use corepc_client::types::v31::GetMempoolEntry;
 use shared::models::{GetRawTransactionModel, MempoolEntrySummary};
 use std::future::Future;
 
@@ -16,6 +18,17 @@ pub trait TransactionRetriever: Clone + Send + Sync {
         &self,
         txid: &str,
     ) -> impl Future<Output = Result<MempoolEntrySummary, ObserverError>> + Send;
+
+    /// Both fetches in one round trip.
+    fn get_raw_transaction_and_mempool_entry(
+        &self,
+        txid: &str,
+    ) -> impl Future<
+        Output = (
+            Result<GetRawTransactionModel, ObserverError>,
+            Result<MempoolEntrySummary, ObserverError>,
+        ),
+    > + Send;
 }
 
 #[derive(Clone)]
@@ -41,7 +54,7 @@ impl TransactionRetriever for TransactionRpcRetriever {
                 client.get_raw_transaction_verbose(txid)
             })
             .await
-            .map_err(|e| not_found_as_missing(e, "No such mempool transaction"))?;
+            .map_err(raw_not_found_as_missing)?;
 
         Ok(GetRawTransactionModel::from(&response))
     }
@@ -54,17 +67,69 @@ impl TransactionRetriever for TransactionRpcRetriever {
                 client.get_mempool_entry(txid)
             })
             .await
-            .map_err(|e| not_found_as_missing(e, "Transaction not in mempool"))?
-            .into_model()
-            .map_err(|e| ObserverError::FailedToFetch(e.to_string()))?;
+            .map_err(entry_not_found_as_missing)?;
 
-        Ok(MempoolEntrySummary::new(&txid, &response.0))
+        entry_summary(&txid, response)
     }
+
+    async fn get_raw_transaction_and_mempool_entry(
+        &self,
+        txid: &str,
+    ) -> (
+        Result<GetRawTransactionModel, ObserverError>,
+        Result<MempoolEntrySummary, ObserverError>,
+    ) {
+        let txid = match parse_txid(txid) {
+            Ok(txid) => txid,
+            Err(e) => return (Err(e.clone()), Err(e)),
+        };
+
+        let mut batch = Batch::default();
+        let raw_slot = batch.get_raw_transaction_verbose(txid);
+        let entry_slot = batch.get_mempool_entry(txid);
+
+        let mut replies = match self
+            .rpc
+            .call_batch("getrawtransaction+getmempoolentry", batch)
+            .await
+        {
+            Ok(replies) => replies,
+            Err(e) => return (Err(e.clone()), Err(e)),
+        };
+
+        let raw = replies
+            .take(raw_slot)
+            .map(|response| GetRawTransactionModel::from(&response))
+            .map_err(|e| raw_not_found_as_missing(ObserverError::FailedToFetch(e.to_string())));
+        let entry = replies
+            .take(entry_slot)
+            .map_err(|e| entry_not_found_as_missing(ObserverError::FailedToFetch(e.to_string())))
+            .and_then(|response| entry_summary(&txid, response));
+        (raw, entry)
+    }
+}
+
+fn entry_summary(
+    txid: &Txid,
+    response: GetMempoolEntry,
+) -> Result<MempoolEntrySummary, ObserverError> {
+    let model = response
+        .into_model()
+        .map_err(|e| ObserverError::FailedToFetch(e.to_string()))?;
+    Ok(MempoolEntrySummary::new(txid, &model.0))
 }
 
 fn parse_txid(txid: &str) -> Result<Txid, ObserverError> {
     txid.parse::<Txid>()
         .map_err(|e| ObserverError::InvalidParams(e.to_string()))
+}
+
+fn raw_not_found_as_missing(e: ObserverError) -> ObserverError {
+    not_found_as_missing(e, "No such mempool transaction")
+}
+
+fn entry_not_found_as_missing(e: ObserverError) -> ObserverError {
+    not_found_as_missing(e, "Transaction not in mempool")
 }
 
 /// Each RPC words "the node does not have this tx" differently, so the caller
