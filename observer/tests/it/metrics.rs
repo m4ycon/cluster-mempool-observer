@@ -1,6 +1,7 @@
 use bitcoincore_zmq::{MonitorMessage, SocketEvent};
 use corepc_client::bitcoin::hashes::Hash;
 use corepc_client::bitcoin::{BlockHash, Txid};
+use observer::clients::custom_corepc_client::Batch;
 use observer::clients::zmq_client::ZmqClient;
 use observer::error::ObserverError;
 use observer::infra::config::ZmqConfig;
@@ -72,6 +73,25 @@ fn rpc_call_separates_methods() {
     assert_series(
         &rendered,
         r#"rpc_call_seconds_count{method="getrawmempool"} 1"#,
+    );
+}
+
+#[test]
+fn rpc_call_batch_times_under_its_label_and_counts_each_failed_request() {
+    let rendered = capture(async {
+        let mut batch = Batch::default();
+        batch.get_raw_transaction_verbose(Txid::all_zeros());
+        batch.get_mempool_entry(Txid::all_zeros());
+        let _ = inert_rpc().call_batch("raw+entry", batch).await;
+    });
+    assert_series(&rendered, r#"rpc_call_seconds_count{method="raw+entry"} 1"#);
+    assert_series(
+        &rendered,
+        r#"rpc_call_errors_total{method="getrawtransaction"} 1"#,
+    );
+    assert_series(
+        &rendered,
+        r#"rpc_call_errors_total{method="getmempoolentry"} 1"#,
     );
 }
 
