@@ -37,7 +37,7 @@ export function HelpButton({ topic }: HelpButtonProps) {
       onClick={handleClick}
       aria-label={`Help: ${entry.title}`}
       className={clsx(
-        'mco-reset inline-flex size-4.5 items-center justify-center rounded-full leading-none',
+        'mco-reset inline-flex size-4.5 shrink-0 items-center justify-center rounded-full leading-none',
         'border border-bar text-[11px] text-bar',
         'hover:border-orange hover:bg-orange hover:text-bg',
         'focus-visible:border-orange focus-visible:bg-orange focus-visible:text-bg',

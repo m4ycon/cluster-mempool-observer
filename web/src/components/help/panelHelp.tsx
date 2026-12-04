@@ -16,6 +16,7 @@ export type HelpTopic =
   | 'feerate.correctness'
   | 'panel.selectedCluster'
   | 'panel.clusterDag'
+  | 'panel.chunks'
   | 'panel.distribution';
 
 /** Panel/control help copy, keyed by topic; shown in the help dialog via `<HelpButton>`. */
@@ -134,11 +135,18 @@ export const PANEL_HELP: Record<
         it can show up in the mempool before we have retrieved all of it, and a
         background service fills that in shortly after, resolving the node. Size
         follows vsize, colour follows fee-rate, both read straight off the
-        transaction. The panel shows a fitted preview -- open the expanded view
-        to pan, zoom, and switch between horizontal and vertical layout.
+        transaction. Each box holds one chunk of the cluster; the help next to
+        the strip below explains how chunks are drawn. The panel shows a fitted
+        preview -- open the expanded view to pan, zoom, and switch between
+        horizontal and vertical layout.
       </span>
     ),
     terms: ['cluster', 'mempool', 'vsize', 'fee-rate'],
+  },
+  'panel.chunks': {
+    title: 'Chunks',
+    body: "The node mines a cluster in chunks. Each box in the graph holds one chunk, labelled with its fee-rate, and the strip lays the chunks out in mining order, width for size and height for fee-rate. A box's colour only tells chunks apart and matches its bar in the strip; the fee-rate is in the transaction's colour and the box's label. Hover a chunk in either to pick it out. Chunk fee-rates are the node's own, so a fee bumped with prioritisetransaction counts there but not in the transaction's colour.",
+    terms: ['chunk', 'fee-rate'],
   },
   'panel.distribution': {
     title: 'Distribution',
