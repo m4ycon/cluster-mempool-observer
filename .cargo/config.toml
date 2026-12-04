@@ -1,0 +1,6 @@
+[env]
+# zeromq-src builds libzmq without these, so its command queue takes its
+# 64-byte-aligned command_t from plain malloc (16-byte aligned). Code built
+# for AVX2, as Ubuntu's amd64v3 gcc does by default, then faults on the
+# aligned 32-byte stores.
+CXXFLAGS = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"
