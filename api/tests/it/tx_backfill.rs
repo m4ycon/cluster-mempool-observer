@@ -1,6 +1,6 @@
 #![cfg(feature = "db_integration_tests")]
 
-use api::db::models::{BackfillStage, Transaction};
+use api::db::models::{BackfillNeeds, Transaction};
 use api::infra::deps::Deps;
 use api::services::tx_backfill::{BackfillRequest, TxBackfillConsumer, TxBackfillQueue};
 use testkit::deps::deps;
@@ -43,9 +43,10 @@ fn consumer_for(
 // region: consumer
 
 #[tokio::test]
-async fn consume_backfills_a_queued_hollow_row() {
+async fn consume_backfills_a_queued_hollow_row_in_one_round_trip() {
     let pool = isolated_pool().await;
-    let deps = deps(pool.clone()).with_transaction_retriever(MockTransactionRetriever::default());
+    let mock = MockTransactionRetriever::default();
+    let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
     deps.repos
         .transaction
         .insert(&TxFixture::new("txa").build())
@@ -60,7 +61,7 @@ async fn consume_backfills_a_queued_hollow_row() {
         queue.clone(),
         deps.mempool_ledger.clone(),
     );
-    queue.enqueue("txa".to_string(), BackfillStage::Raw);
+    queue.enqueue("txa".to_string(), BackfillNeeds::ALL);
 
     let (recorder, handle) = local_recorder();
     let guard = metrics::set_default_local_recorder(&recorder);
@@ -72,12 +73,9 @@ async fn consume_backfills_a_queued_hollow_row() {
     let row = stored_tx(&deps.repos.transaction, "txa").await;
     assert_eq!(row.input_txids, Some(vec!["parent-of-txa".to_string()]));
     assert_eq!(row.weight, 564);
-    assert_eq!(
-        row.fee,
-        Some(TX_FEE),
-        "the entry stage ran right after the raw one"
-    );
+    assert_eq!(row.fee, Some(TX_FEE));
     assert!(row.is_complete());
+    assert_eq!(mock.batches_fetched(), vec!["txa".to_string()]);
 
     let rendered = handle.render();
     assert_series(&rendered, r#"tx_backfill_total{stage="raw"} 1"#);
@@ -108,7 +106,7 @@ async fn consume_leaves_row_untouched_when_it_already_has_parents() {
         queue.clone(),
         deps.mempool_ledger.clone(),
     );
-    queue.enqueue("txd".to_string(), BackfillStage::Raw);
+    queue.enqueue("txd".to_string(), BackfillNeeds::ALL);
 
     let (recorder, handle) = local_recorder();
     let guard = metrics::set_default_local_recorder(&recorder);
@@ -117,14 +115,11 @@ async fn consume_leaves_row_untouched_when_it_already_has_parents() {
     consumer.consume(rx, shutdown).await;
     drop(guard);
 
-    // the guard in `backfill_raw` makes the late write a no-op
-    let input_txids = stored_tx(&deps.repos.transaction, "txd").await.input_txids;
-    assert_eq!(input_txids, Some(vec!["already-known".to_string()]));
+    // the guards in `backfill_raw` and `backfill_fee` make the late writes no-ops
+    let row = stored_tx(&deps.repos.transaction, "txd").await;
+    assert_eq!(row.input_txids, Some(vec!["already-known".to_string()]));
+    assert_eq!(row.fee, Some(TX_FEE));
     assert_no_series(&handle.render(), "tx_backfill_total");
-    assert!(
-        mock.entries_fetched().is_empty(),
-        "a row the raw stage found complete owes no entry stage"
-    );
 }
 
 #[tokio::test]
@@ -150,7 +145,7 @@ async fn consume_drains_the_full_backlog_buffered_before_shutdown() {
         deps.mempool_ledger.clone(),
     );
     for txid in ["a", "b", "c"] {
-        queue.enqueue(txid.to_string(), BackfillStage::Raw);
+        queue.enqueue(txid.to_string(), BackfillNeeds::ALL);
     }
 
     // shutdown is requested before `consume` ever starts draining
@@ -189,8 +184,8 @@ async fn consume_retries_a_transient_failure_without_blocking_others() {
         queue.clone(),
         deps.mempool_ledger.clone(),
     );
-    queue.enqueue("fails".to_string(), BackfillStage::Raw);
-    queue.enqueue("ok".to_string(), BackfillStage::Raw);
+    queue.enqueue("fails".to_string(), BackfillNeeds::ALL);
+    queue.enqueue("ok".to_string(), BackfillNeeds::ALL);
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_for_consumer = shutdown.clone();
@@ -215,6 +210,19 @@ async fn consume_retries_a_transient_failure_without_blocking_others() {
 
     let fails = stored_tx(&deps.repos.transaction, "fails").await;
     assert_eq!(fails.input_txids, None);
+    assert_eq!(
+        fails.fee,
+        Some(TX_FEE),
+        "the fee that came back with the failed raw fetch is kept"
+    );
+    assert_eq!(
+        mock.entries_fetched()
+            .into_iter()
+            .filter(|t| t == "fails")
+            .count(),
+        1,
+        "retries fetch only the raw tx"
+    );
 
     let ok = stored_tx(&deps.repos.transaction, "ok").await;
     assert_eq!(ok.input_txids, Some(vec!["parent-of-ok".to_string()]));
@@ -244,7 +252,7 @@ async fn consume_abandons_an_in_flight_retry_backoff_on_shutdown() {
         queue.clone(),
         deps.mempool_ledger.clone(),
     );
-    queue.enqueue("fails".to_string(), BackfillStage::Raw);
+    queue.enqueue("fails".to_string(), BackfillNeeds::ALL);
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_for_consumer = shutdown.clone();
@@ -303,7 +311,7 @@ async fn consume_gives_up_immediately_on_a_malformed_txid() {
         queue.clone(),
         deps.mempool_ledger.clone(),
     );
-    queue.enqueue("bad".to_string(), BackfillStage::Raw);
+    queue.enqueue("bad".to_string(), BackfillNeeds::ALL);
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_for_consumer = shutdown.clone();
@@ -324,12 +332,13 @@ async fn consume_gives_up_immediately_on_a_malformed_txid() {
         .count();
     assert_eq!(attempts, 1, "a txid that cannot parse must not be retried");
 
-    let input_txids = stored_tx(&deps.repos.transaction, "bad").await.input_txids;
-    assert_eq!(input_txids, None);
+    let row = stored_tx(&deps.repos.transaction, "bad").await;
+    assert_eq!(row.input_txids, None);
+    assert_eq!(row.fee, None);
 }
 
 #[tokio::test]
-async fn consume_at_the_entry_stage_fetches_only_the_fee() {
+async fn consume_fetches_only_the_fee_when_only_the_fee_is_missing() {
     let pool = isolated_pool().await;
     let mock = MockTransactionRetriever::default();
     let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
@@ -345,7 +354,7 @@ async fn consume_at_the_entry_stage_fetches_only_the_fee() {
         .expect("seed row missing only the fee");
 
     let (queue, rx, consumer) = consumer_for(&deps);
-    queue.enqueue("txe".to_string(), BackfillStage::Entry);
+    queue.enqueue("txe".to_string(), BackfillNeeds::FEE_ONLY);
 
     let (recorder, handle) = local_recorder();
     let guard = metrics::set_default_local_recorder(&recorder);
@@ -368,7 +377,7 @@ async fn consume_at_the_entry_stage_fetches_only_the_fee() {
 }
 
 #[tokio::test]
-async fn consume_skips_the_entry_stage_when_the_fee_is_already_known() {
+async fn consume_fetches_only_the_raw_tx_when_the_fee_is_already_known() {
     let pool = isolated_pool().await;
     let mock = MockTransactionRetriever::default();
     let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
@@ -382,7 +391,7 @@ async fn consume_skips_the_entry_stage_when_the_fee_is_already_known() {
         .expect("seed bootstrap row");
 
     let (queue, rx, consumer) = consumer_for(&deps);
-    queue.enqueue("txb".to_string(), BackfillStage::Raw);
+    queue.enqueue("txb".to_string(), BackfillNeeds::RAW_ONLY);
 
     let shutdown = Arc::new(Notify::new());
     shutdown.notify_one();
@@ -397,7 +406,7 @@ async fn consume_skips_the_entry_stage_when_the_fee_is_already_known() {
 }
 
 #[tokio::test]
-async fn consume_keeps_the_raw_stage_when_the_tx_leaves_before_the_entry_stage() {
+async fn consume_keeps_the_raw_tx_when_the_fee_finds_the_tx_gone() {
     let pool = isolated_pool().await;
     let mock = MockTransactionRetriever::entry_not_found_for(["gone".to_string()]);
     let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
@@ -408,7 +417,7 @@ async fn consume_keeps_the_raw_stage_when_the_tx_leaves_before_the_entry_stage()
         .expect("seed hollow row");
 
     let (queue, rx, consumer) = consumer_for(&deps);
-    queue.enqueue("gone".to_string(), BackfillStage::Raw);
+    queue.enqueue("gone".to_string(), BackfillNeeds::ALL);
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_for_consumer = shutdown.clone();
@@ -438,7 +447,7 @@ async fn consume_keeps_the_raw_stage_when_the_tx_leaves_before_the_entry_stage()
 }
 
 #[tokio::test]
-async fn consume_retries_a_failed_entry_stage_without_refetching_the_raw_tx() {
+async fn consume_retries_a_failed_fee_without_refetching_the_raw_tx() {
     let pool = isolated_pool().await;
     let mock = MockTransactionRetriever::entry_failing_for(["flaky".to_string()]);
     let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
@@ -449,7 +458,7 @@ async fn consume_retries_a_failed_entry_stage_without_refetching_the_raw_tx() {
         .expect("seed hollow row");
 
     let (queue, rx, consumer) = consumer_for(&deps);
-    queue.enqueue("flaky".to_string(), BackfillStage::Raw);
+    queue.enqueue("flaky".to_string(), BackfillNeeds::ALL);
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_for_consumer = shutdown.clone();
@@ -474,7 +483,7 @@ async fn consume_retries_a_failed_entry_stage_without_refetching_the_raw_tx() {
     assert_eq!(
         row.input_txids,
         Some(vec!["parent-of-flaky".to_string()]),
-        "the raw stage's write survives the entry stage failing"
+        "the raw tx's write survives the fee failing"
     );
     assert_eq!(row.fee, None);
 }

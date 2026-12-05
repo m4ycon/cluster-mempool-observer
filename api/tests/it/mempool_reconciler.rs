@@ -5,7 +5,7 @@
 //! `MempoolLedger` it consumes, never through a generator -- that wiring is
 //! step 4.
 
-use api::db::models::{BackfillStage, ClusterStatus, DeltaReason, NewTransaction};
+use api::db::models::{BackfillNeeds, ClusterStatus, DeltaReason, NewTransaction};
 use api::db::schema::{mempool_deltas, transactions};
 use api::db::{MempoolLedgerRepository, TRANSACTION_INSERT_CHUNK_SIZE};
 use api::infra::deps::Deps;
@@ -25,18 +25,18 @@ use testkit::fixtures::{
 use testkit::mocks::{MockClusterRetriever, MockTransactionRetriever};
 use testkit::postgres::isolated_pool;
 
-/// Drains every txid currently queued for backfill, with the stage it starts
-/// at, in FIFO order.
+/// Drains every txid currently queued for backfill, with what it needs, in
+/// FIFO order.
 fn drain_enqueued<TR: TransactionRetriever, CR: ClusterRetriever, BR: BlockRetriever>(
     deps: &Deps<TR, CR, BR>,
-) -> Vec<(String, BackfillStage)> {
+) -> Vec<(String, BackfillNeeds)> {
     let mut rx = deps
         .tx_backfill_queue
         .take_receiver()
         .expect("receiver taken exactly once");
     let mut queued = Vec::new();
     while let Ok(req) = rx.try_recv() {
-        queued.push((req.txid, req.stage));
+        queued.push((req.txid, req.needs));
     }
     queued
 }
@@ -91,7 +91,7 @@ async fn one_add_writes_a_row_a_hollow_tx_and_enqueues_backfill() {
 
     assert_eq!(
         drain_enqueued(&deps),
-        vec![("a".to_string(), BackfillStage::Raw)]
+        vec![("a".to_string(), BackfillNeeds::ALL)]
     );
     assert_eq!(deps.mempool_ledger.pending_len(), 0);
 }
@@ -137,7 +137,7 @@ async fn add_of_a_tx_that_already_exists_writes_no_new_tx_row_and_enqueues_nothi
 }
 
 #[tokio::test]
-async fn add_of_a_tx_whose_row_is_still_incomplete_enqueues_backfill_at_the_missing_stage() {
+async fn add_of_a_tx_whose_row_is_still_incomplete_enqueues_backfill_of_the_missing_parts() {
     let pool = isolated_pool().await;
     let deps = base_deps(pool.clone());
 
@@ -170,10 +170,10 @@ async fn add_of_a_tx_whose_row_is_still_incomplete_enqueues_backfill_at_the_miss
     assert_eq!(
         enqueued,
         vec![
-            ("hollow".to_string(), BackfillStage::Raw),
-            ("no_fee".to_string(), BackfillStage::Entry),
-            ("no_parents".to_string(), BackfillStage::Raw),
-            ("no_weight".to_string(), BackfillStage::Raw),
+            ("hollow".to_string(), BackfillNeeds::ALL),
+            ("no_fee".to_string(), BackfillNeeds::FEE_ONLY),
+            ("no_parents".to_string(), BackfillNeeds::RAW_ONLY),
+            ("no_weight".to_string(), BackfillNeeds::RAW_ONLY),
         ]
     );
 }

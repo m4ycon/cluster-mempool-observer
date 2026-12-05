@@ -1,6 +1,6 @@
 #![cfg(feature = "db_integration_tests")]
 
-use api::db::models::{BackfillStage, NewTransaction, Transaction};
+use api::db::models::{BackfillNeeds, NewTransaction, Transaction};
 use api::db::schema::transactions;
 use api::db::{TRANSACTION_INSERT_CHUNK_SIZE, TransactionRepository};
 use diesel::prelude::*;
@@ -150,7 +150,7 @@ async fn backfill_raw_sets_parents_and_weight_and_reports_the_fee_still_owed() {
         .await
         .expect("backfill raw")
         .expect("the hollow row was filled");
-    assert_eq!(fill.backfill_stage(), Some(BackfillStage::Entry));
+    assert_eq!(fill.backfill_needs(), Some(BackfillNeeds::FEE_ONLY));
 
     let row = stored(&repo, "deadbeef").await;
     assert_eq!(
@@ -179,7 +179,7 @@ async fn backfill_raw_completes_a_row_whose_fee_is_already_known() {
         .await
         .expect("backfill raw")
         .expect("the row lacking parents was filled");
-    assert_eq!(fill.backfill_stage(), None);
+    assert_eq!(fill.backfill_needs(), None);
 
     let row = stored(&repo, "deadbeef").await;
     assert_eq!(row.fee, Some(TX_FEE));
@@ -232,7 +232,7 @@ async fn backfill_fee_completes_a_row_that_already_has_parents_and_weight() {
         .await
         .expect("backfill fee")
         .expect("the row lacking a fee was filled");
-    assert_eq!(fill.backfill_stage(), None);
+    assert_eq!(fill.backfill_needs(), None);
 
     let row = stored(&repo, "deadbeef").await;
     assert_eq!(row.fee, Some(1234));
@@ -253,7 +253,7 @@ async fn backfill_fee_leaves_a_row_incomplete_while_its_parents_are_missing() {
         .await
         .expect("backfill fee")
         .expect("the row lacking a fee was filled");
-    assert_eq!(fill.backfill_stage(), Some(BackfillStage::Raw));
+    assert_eq!(fill.backfill_needs(), Some(BackfillNeeds::RAW_ONLY));
 
     let row = stored(&repo, "deadbeef").await;
     assert_eq!(row.fee, Some(1234));

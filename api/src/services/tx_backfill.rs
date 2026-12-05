@@ -1,8 +1,9 @@
 use crate::db::TransactionRepository;
-use crate::db::models::BackfillStage;
+use crate::db::models::BackfillNeeds;
 use observer::error::ObserverError;
 use observer::retrievers::{TransactionRetriever, TransactionRpcRetriever};
 use shared::backoff::jittered;
+use shared::models::{GetRawTransactionModel, MempoolEntrySummary};
 use shared::snapshot::MempoolLedger;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,25 +34,26 @@ const RETRY_JITTER: f64 = 0.2;
 /// metrics: Txids sent for enrichment; retries are not counted again.
 const TX_BACKFILL_ENQUEUED_TOTAL: &str = "tx_backfill_enqueued_total";
 
-/// metrics: Rows successfully enriched from a node fetch, labelled by stage.
+/// metrics: Rows successfully enriched from a node fetch, labelled by the RPC
+/// that supplied the data (`raw` or `entry`).
 const TX_BACKFILL_TOTAL: &str = "tx_backfill_total";
 
 /// metrics: Backfill requests, first tries and retries alike, dropped because the queue was full.
 const TX_BACKFILL_QUEUE_DROPPED_TOTAL: &str = "tx_backfill_queue_dropped_total";
 
-/// One txid queued for enrichment from the node, from `stage` onwards.
+/// One txid queued for enrichment from the node, of the parts it `needs`.
 pub struct BackfillRequest {
     pub txid: String,
     pub attempts: u8,
-    pub stage: BackfillStage,
+    pub needs: BackfillNeeds,
 }
 
 impl BackfillRequest {
-    pub fn new(txid: String, stage: BackfillStage) -> Self {
+    pub fn new(txid: String, needs: BackfillNeeds) -> Self {
         Self {
             txid,
             attempts: 0,
-            stage,
+            needs,
         }
     }
 }
@@ -72,8 +74,8 @@ impl TxBackfillQueue {
         }
     }
 
-    pub fn enqueue(&self, txid: String, stage: BackfillStage) {
-        if self.send(BackfillRequest::new(txid, stage)) {
+    pub fn enqueue(&self, txid: String, needs: BackfillNeeds) {
+        if self.send(BackfillRequest::new(txid, needs)) {
             metrics::counter!(TX_BACKFILL_ENQUEUED_TOTAL).increment(1);
         }
     }
@@ -178,106 +180,108 @@ impl<TR: TransactionRetriever + 'static> TxBackfillConsumer<TR> {
         while in_flight.join_next().await.is_some() {}
     }
 
-    /// Runs one request from its stage onwards; releases `permit` before any retry
-    /// backoff so a retrying request never holds a fetch slot hostage for the delay.
-    /// A failed stage is retried on its own, never re-running the stages before it.
+    /// Fetches what the request needs and persists whatever came back; releases
+    /// `permit` before any retry backoff so a retrying request never holds a
+    /// fetch slot hostage for the delay. Only the parts that failed are retried.
     async fn process(self, req: BackfillRequest, permit: tokio::sync::OwnedSemaphorePermit) {
-        let outcome = self.run_stages(&req.txid, req.stage).await;
+        let outcome = self.fill(&req.txid, req.needs).await;
         drop(permit);
 
-        let Err((stage, e)) = outcome else { return };
-        match e {
-            ObserverError::TxNotFoundInMempool(_) => {
-                // terminal: confirmed or evicted before we got to it. The block
-                // path, if any, already wrote the complete row -- nothing to do.
-                tracing::info!(
-                    "tx_backfill: {} no longer in the node's mempool at the {} stage, leaving it hollow",
-                    req.txid,
-                    stage.as_str()
-                );
+        let Err((missing, e)) = outcome else { return };
+        let attempts_made = req.attempts.saturating_add(1);
+        let in_mempool = self.mempool_ledger.contains(&req.txid);
+        if !should_retry(attempts_made, in_mempool) {
+            tracing::warn!(
+                "tx_backfill: giving up on the {} of {} after {attempts_made} attempts: {e}",
+                missing.as_str(),
+                req.txid,
+            );
+            return;
+        }
+
+        if attempts_made == MAX_ATTEMPTS {
+            tracing::warn!(
+                "tx_backfill: still failing to fetch the {} of {} after {attempts_made} attempts, \
+                 retrying while it stays in the mempool: {e}",
+                missing.as_str(),
+                req.txid
+            );
+        } else {
+            tracing::debug!(
+                "tx_backfill: transient failure fetching the {} of {}, retrying: {e}",
+                missing.as_str(),
+                req.txid
+            );
+        }
+
+        let backoff = jittered(
+            retry_backoff(req.attempts),
+            RETRY_JITTER,
+            &(&req.txid, req.attempts),
+        );
+        // shutdown closes the queue, so a backoff still running then can
+        // only end in a dropped requeue -- abandon it and let the drain finish
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {
+                self.queue.requeue(BackfillRequest {
+                    txid: req.txid,
+                    attempts: attempts_made,
+                    needs: missing,
+                });
             }
-            ObserverError::InvalidParams(e) => {
-                // terminal: the txid does not parse, so no amount of retrying makes
-                // the node answer. Whatever put it on the queue is the bug.
-                tracing::warn!(
-                    "tx_backfill: refusing to fetch malformed txid {}: {e}",
+            _ = self.queue.closed() => {
+                tracing::debug!(
+                    "tx_backfill: shutting down, dropping retry for {}",
                     req.txid
                 );
             }
-            e => {
-                let attempts_made = req.attempts.saturating_add(1);
-                let in_mempool = self.mempool_ledger.contains(&req.txid);
-                if should_retry(attempts_made, in_mempool) {
-                    if attempts_made == MAX_ATTEMPTS {
-                        tracing::warn!(
-                            "tx_backfill: still failing the {} stage of {} after {attempts_made} attempts, \
-                             retrying while it stays in the mempool: {e}",
-                            stage.as_str(),
-                            req.txid
-                        );
-                    } else {
-                        tracing::debug!(
-                            "tx_backfill: transient failure at the {} stage of {}, retrying: {e}",
-                            stage.as_str(),
-                            req.txid
-                        );
-                    }
-
-                    let backoff = jittered(
-                        retry_backoff(req.attempts),
-                        RETRY_JITTER,
-                        &(&req.txid, req.attempts),
-                    );
-                    // shutdown closes the queue, so a backoff still running then can
-                    // only end in a dropped requeue -- abandon it and let the drain finish
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {
-                            self.queue.requeue(BackfillRequest {
-                                txid: req.txid,
-                                attempts: attempts_made,
-                                stage,
-                            });
-                        }
-                        _ = self.queue.closed() => {
-                            tracing::debug!(
-                                "tx_backfill: shutting down, dropping retry for {}",
-                                req.txid
-                            );
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        "tx_backfill: giving up on the {} stage of {} after {attempts_made} attempts: {e}",
-                        stage.as_str(),
-                        req.txid,
-                    );
-                }
-            }
         }
     }
 
-    async fn run_stages(
+    /// Fails with the parts that are worth fetching again, and the last error
+    /// that made them so.
+    async fn fill(
         &self,
         txid: &str,
-        stage: BackfillStage,
-    ) -> Result<(), (BackfillStage, ObserverError)> {
-        let mut stage = Some(stage);
-        if stage == Some(BackfillStage::Raw) {
-            stage = self
-                .run_raw_stage(txid)
-                .await
-                .map_err(|e| (BackfillStage::Raw, e))?;
+        needs: BackfillNeeds,
+    ) -> Result<(), (BackfillNeeds, ObserverError)> {
+        let retriever = &self.transaction_retriever;
+        let (raw, entry) = match (needs.parents_and_weight, needs.fee) {
+            (true, true) => {
+                let (raw, entry) = retriever.get_raw_transaction_and_mempool_entry(txid).await;
+                (Some(raw), Some(entry))
+            }
+            (true, false) => (Some(retriever.get_raw_transaction(txid).await), None),
+            (false, true) => (None, Some(retriever.get_mempool_entry(txid).await)),
+            (false, false) => (None, None),
+        };
+
+        let mut missing = BackfillNeeds::default();
+        let mut error = None;
+        match raw {
+            Some(Ok(tx)) => self.persist_raw(txid, &tx).await,
+            Some(Err(e)) => {
+                if let Some(e) = retryable(txid, "parents and weight", e) {
+                    missing.parents_and_weight = true;
+                    error = Some(e);
+                }
+            }
+            None => {}
         }
-        if stage == Some(BackfillStage::Entry) {
-            self.run_entry_stage(txid)
-                .await
-                .map_err(|e| (BackfillStage::Entry, e))?;
+        match entry {
+            Some(Ok(entry)) => self.persist_fee(txid, &entry).await,
+            Some(Err(e)) => {
+                if let Some(e) = retryable(txid, "fee", e) {
+                    missing.fee = true;
+                    error = Some(e);
+                }
+            }
+            None => {}
         }
-        Ok(())
+        error.map_or(Ok(()), |e| Err((missing, e)))
     }
 
-    async fn run_raw_stage(&self, txid: &str) -> Result<Option<BackfillStage>, ObserverError> {
-        let tx = self.transaction_retriever.get_raw_transaction(txid).await?;
+    async fn persist_raw(&self, txid: &str, tx: &GetRawTransactionModel) {
         match self
             .transaction_repository
             .backfill_raw(txid, &tx.input_txids, tx.weight as i64)
@@ -285,44 +289,55 @@ impl<TR: TransactionRetriever + 'static> TxBackfillConsumer<TR> {
         {
             Ok(None) => {
                 tracing::warn!("tx_backfill: fetched {txid} but no hollow row was left to fill");
-                Ok(None)
             }
-            Ok(Some(fill)) => {
-                metrics::counter!(TX_BACKFILL_TOTAL, "stage" => BackfillStage::Raw.as_str())
-                    .increment(1);
-                Ok(fill.backfill_stage())
+            Ok(Some(_)) => {
+                metrics::counter!(TX_BACKFILL_TOTAL, "stage" => "raw").increment(1);
             }
-            Err(e) => {
-                tracing::error!("tx_backfill: failed to persist {txid}: {e}");
-                Ok(None)
-            }
+            Err(e) => tracing::error!("tx_backfill: failed to persist {txid}: {e}"),
         }
     }
 
-    async fn run_entry_stage(&self, txid: &str) -> Result<Option<BackfillStage>, ObserverError> {
-        let entry = self.transaction_retriever.get_mempool_entry(txid).await?;
+    async fn persist_fee(&self, txid: &str, entry: &MempoolEntrySummary) {
         match self
             .transaction_repository
             .backfill_fee(txid, entry.fee_in_sats as i64)
             .await
         {
             Ok(None) => {
-                // as in the raw stage: legitimate only if the block path got there first
+                // as for the raw part: legitimate only if the block path got there first
                 tracing::warn!(
                     "tx_backfill: fetched the fee of {txid} but no row was left without one"
                 );
-                Ok(None)
             }
-            Ok(Some(fill)) => {
-                metrics::counter!(TX_BACKFILL_TOTAL, "stage" => BackfillStage::Entry.as_str())
-                    .increment(1);
-                Ok(fill.backfill_stage())
+            Ok(Some(_)) => {
+                metrics::counter!(TX_BACKFILL_TOTAL, "stage" => "entry").increment(1);
             }
-            Err(e) => {
-                tracing::error!("tx_backfill: failed to persist the fee of {txid}: {e}");
-                Ok(None)
-            }
+            Err(e) => tracing::error!("tx_backfill: failed to persist the fee of {txid}: {e}"),
         }
+    }
+}
+
+/// `None` when no retry can change the node's answer about this part.
+fn retryable(txid: &str, part: &str, e: ObserverError) -> Option<ObserverError> {
+    match e {
+        ObserverError::TxNotFoundInMempool(_) => {
+            // confirmed or evicted before we got to it. The block path, if
+            // any, already wrote the complete row -- nothing to do.
+            tracing::info!(
+                "tx_backfill: {txid} no longer in the node's mempool when fetching its {part}, \
+                 leaving it incomplete"
+            );
+            None
+        }
+        ObserverError::InvalidParams(e) => {
+            // the txid does not parse, so no amount of retrying makes the node
+            // answer. Whatever put it on the queue is the bug.
+            tracing::warn!(
+                "tx_backfill: refusing to fetch the {part} of malformed txid {txid}: {e}"
+            );
+            None
+        }
+        e => Some(e),
     }
 }
 
@@ -348,7 +363,7 @@ mod queue_tests {
     #[test]
     fn backfill_request_new_starts_at_zero_attempts() {
         assert_eq!(
-            BackfillRequest::new("a".to_string(), BackfillStage::Raw).attempts,
+            BackfillRequest::new("a".to_string(), BackfillNeeds::ALL).attempts,
             0
         );
     }
@@ -394,8 +409,8 @@ mod queue_tests {
         let mut rx = queue.take_receiver().expect("receiver");
 
         let rendered = testkit::metrics::capture(async {
-            queue.enqueue("a".to_string(), BackfillStage::Raw);
-            queue.enqueue("b".to_string(), BackfillStage::Raw); // queue full, dropped rather than blocked
+            queue.enqueue("a".to_string(), BackfillNeeds::ALL);
+            queue.enqueue("b".to_string(), BackfillNeeds::ALL); // queue full, dropped rather than blocked
         });
         testkit::metrics::assert_series(&rendered, "tx_backfill_enqueued_total 1");
         testkit::metrics::assert_series(&rendered, "tx_backfill_queue_dropped_total 1");
@@ -417,20 +432,20 @@ mod queue_tests {
             queue.requeue(BackfillRequest {
                 txid: "a".to_string(),
                 attempts: 3,
-                stage: BackfillStage::Entry,
+                needs: BackfillNeeds::FEE_ONLY,
             });
             queue.requeue(BackfillRequest {
                 txid: "b".to_string(),
                 attempts: 1,
-                stage: BackfillStage::Raw,
+                needs: BackfillNeeds::ALL,
             });
         });
         testkit::metrics::assert_series(&rendered, "tx_backfill_queue_dropped_total 1");
 
         let first = rx.try_recv().expect("first requeued txid available");
         assert_eq!(
-            (first.txid.as_str(), first.attempts, first.stage),
-            ("a", 3, BackfillStage::Entry)
+            (first.txid.as_str(), first.attempts, first.needs),
+            ("a", 3, BackfillNeeds::FEE_ONLY)
         );
         assert!(
             rx.try_recv().is_err(),

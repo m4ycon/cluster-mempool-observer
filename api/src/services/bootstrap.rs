@@ -211,11 +211,11 @@ impl BootstrapService {
         };
 
         let mut queued = 0;
-        for (txid, stage) in fills
+        for (txid, needs) in fills
             .into_iter()
-            .filter_map(|(txid, fill)| fill.backfill_stage().map(|stage| (txid, stage)))
+            .filter_map(|(txid, fill)| fill.backfill_needs().map(|needs| (txid, needs)))
         {
-            self.tx_backfill_queue.enqueue(txid, stage);
+            self.tx_backfill_queue.enqueue(txid, needs);
             queued += 1;
         }
         if queued > 0 {

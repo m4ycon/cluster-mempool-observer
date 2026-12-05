@@ -1,4 +1,4 @@
-use crate::db::models::BackfillStage;
+use crate::db::models::BackfillNeeds;
 use crate::db::{FlushOutcome, MempoolLedgerRepository};
 use crate::infra::block_gate::BlockGate;
 use crate::services::cluster::ClusterService;
@@ -149,19 +149,19 @@ impl<CR: ClusterRetriever> MempoolReconciler<CR> {
             .increment(removed_count as u64);
         metrics::counter!(MDELTA_NEW_TXS_TOTAL).increment(outcome.new_txids.len() as u64);
 
-        // new rows were just inserted hollow, so they need every stage
+        // new rows were just inserted hollow, so they need every part
         let to_backfill = outcome
             .new_txids
             .drain(..)
-            .map(|txid| (txid, BackfillStage::Raw))
+            .map(|txid| (txid, BackfillNeeds::ALL))
             .chain(
                 outcome
                     .existing
                     .drain(..)
-                    .filter_map(|(txid, fill)| fill.backfill_stage().map(|stage| (txid, stage))),
+                    .filter_map(|(txid, fill)| fill.backfill_needs().map(|needs| (txid, needs))),
             );
-        for (txid, stage) in to_backfill {
-            self.tx_backfill_queue.enqueue(txid, stage);
+        for (txid, needs) in to_backfill {
+            self.tx_backfill_queue.enqueue(txid, needs);
         }
 
         self.pubsub

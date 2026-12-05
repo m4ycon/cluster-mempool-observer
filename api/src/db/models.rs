@@ -81,7 +81,7 @@ impl Transaction {
             weight: self.weight,
             has_fee: self.fee.is_some(),
         }
-        .backfill_stage()
+        .backfill_needs()
         .is_none()
     }
 }
@@ -95,31 +95,46 @@ pub struct StoredTxFill {
 }
 
 impl StoredTxFill {
-    /// The first stage the row still needs, or `None` once it is complete.
-    pub fn backfill_stage(&self) -> Option<BackfillStage> {
-        if !self.has_parents || self.weight == 0 {
-            Some(BackfillStage::Raw)
-        } else if !self.has_fee {
-            Some(BackfillStage::Entry)
-        } else {
-            None
-        }
+    /// What the row still lacks, or `None` once it is complete.
+    pub fn backfill_needs(&self) -> Option<BackfillNeeds> {
+        let needs = BackfillNeeds {
+            parents_and_weight: !self.has_parents || self.weight == 0,
+            fee: !self.has_fee,
+        };
+        (needs.parents_and_weight || needs.fee).then_some(needs)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackfillStage {
-    /// `getrawtransaction` for parents and weight
-    Raw,
-    /// `getmempoolentry` for the fee
-    Entry,
+/// The parts of a row a backfill still has to fetch from the node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackfillNeeds {
+    pub parents_and_weight: bool,
+    pub fee: bool,
 }
 
-impl BackfillStage {
+impl BackfillNeeds {
+    pub const ALL: Self = Self {
+        parents_and_weight: true,
+        fee: true,
+    };
+
+    /// Named after `getrawtransaction`, the fetch that fills parents and weight.
+    pub const RAW_ONLY: Self = Self {
+        parents_and_weight: true,
+        fee: false,
+    };
+
+    pub const FEE_ONLY: Self = Self {
+        parents_and_weight: false,
+        fee: true,
+    };
+
     pub fn as_str(self) -> &'static str {
-        match self {
-            BackfillStage::Raw => "raw",
-            BackfillStage::Entry => "entry",
+        match (self.parents_and_weight, self.fee) {
+            (true, true) => "parents, weight and fee",
+            (true, false) => "parents and weight",
+            (false, true) => "fee",
+            (false, false) => "nothing",
         }
     }
 }
@@ -412,33 +427,27 @@ pub struct SystemEventRow {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackfillStage, ClusterStatus, DeltaDirection, DeltaReason, StoredTxFill, SystemEventKind,
+        BackfillNeeds, ClusterStatus, DeltaDirection, DeltaReason, StoredTxFill, SystemEventKind,
     };
 
     #[test]
-    fn backfill_starts_at_the_first_stage_the_row_still_needs() {
+    fn backfill_needs_each_part_the_row_lacks() {
         let fill = |has_parents, weight, has_fee| StoredTxFill {
             has_parents,
             weight,
             has_fee,
         };
-        assert_eq!(
-            fill(false, 0, false).backfill_stage(),
-            Some(BackfillStage::Raw)
-        );
-        assert_eq!(
-            fill(false, 561, true).backfill_stage(),
-            Some(BackfillStage::Raw)
-        );
-        assert_eq!(
-            fill(true, 0, true).backfill_stage(),
-            Some(BackfillStage::Raw)
-        );
-        assert_eq!(
-            fill(true, 561, false).backfill_stage(),
-            Some(BackfillStage::Entry)
-        );
-        assert_eq!(fill(true, 561, true).backfill_stage(), None);
+        let needs = |parents_and_weight, fee| {
+            Some(BackfillNeeds {
+                parents_and_weight,
+                fee,
+            })
+        };
+        assert_eq!(fill(false, 0, false).backfill_needs(), needs(true, true));
+        assert_eq!(fill(false, 561, true).backfill_needs(), needs(true, false));
+        assert_eq!(fill(true, 0, true).backfill_needs(), needs(true, false));
+        assert_eq!(fill(true, 561, false).backfill_needs(), needs(false, true));
+        assert_eq!(fill(true, 561, true).backfill_needs(), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #![cfg(all(feature = "db_integration_tests", feature = "node_integration_tests"))]
 
-use api::db::models::{BackfillStage, SystemEventKind};
+use api::db::models::{BackfillNeeds, SystemEventKind};
 use api::db::schema::{blocks, transactions};
 use api::db::{BlockRepository, DbPool, MempoolDeltaRepository, Repos, SystemEventRepository};
 use api::infra::config::ApiConfig;
@@ -56,14 +56,14 @@ async fn run_bootstrap_with_deps(node: &BitcoinD, pool: DbPool) -> Deps {
     deps
 }
 
-fn drain_backfill_queue(deps: &Deps) -> Vec<(String, BackfillStage)> {
+fn drain_backfill_queue(deps: &Deps) -> Vec<(String, BackfillNeeds)> {
     let mut rx = deps
         .tx_backfill_queue
         .take_receiver()
         .expect("receiver not taken yet");
     let mut queued = Vec::new();
     while let Ok(req) = rx.try_recv() {
-        queued.push((req.txid, req.stage));
+        queued.push((req.txid, req.needs));
     }
     queued
 }
@@ -271,7 +271,7 @@ async fn bootstrap_queues_a_known_live_row_still_missing_its_parents() {
 
     assert_eq!(
         drain_backfill_queue(&deps),
-        vec![(txid, BackfillStage::Raw)],
+        vec![(txid, BackfillNeeds::RAW_ONLY)],
         "only getrawtransaction can supply the parents"
     );
 }
@@ -302,7 +302,7 @@ async fn bootstrap_queues_the_rows_it_wrote_for_parent_backfill() {
 
     assert_eq!(
         drain_backfill_queue(&deps),
-        vec![(txid, BackfillStage::Raw)],
+        vec![(txid, BackfillNeeds::RAW_ONLY)],
         "a mempool tx present at boot must be queued for getrawtransaction, or it keeps \
          its NULL input_txids forever and never enters the dependency graph"
     );
