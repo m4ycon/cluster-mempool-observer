@@ -1,4 +1,5 @@
 import { Link, Outlet } from '@tanstack/react-router';
+import { ApiOutageToast } from './components/ApiOutageToast';
 import { ConnectionDot } from './components/ConnectionDot';
 import { Dialog } from './components/dialog/Dialog';
 import { Tooltip } from './components/Tooltip';
@@ -51,6 +52,7 @@ export function RootLayout() {
       </div>
 
       <Dialog />
+      <ApiOutageToast />
     </div>
   );
 }
