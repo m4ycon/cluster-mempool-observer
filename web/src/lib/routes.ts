@@ -18,6 +18,7 @@ function rangeParams(range: ChartRange): string {
 
 export const ApiRoutes = {
   ws: `${WS_BASE_URL}/ws`,
+  health: '/health',
   mempoolGauges: (metric: GaugeMetric, range: ChartRange) =>
     `/mempool/gauges/${metric}?${rangeParams(range)}`,
   mempoolCounters: (range: ChartRange) =>
