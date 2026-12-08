@@ -1,8 +1,8 @@
-use api::infra::readiness::Phase;
 use api::infra::router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
+use shared::api::StartupPhase;
 use testkit::deps::inert_deps;
 use tower::ServiceExt;
 
@@ -20,7 +20,7 @@ async fn get(app: &axum::Router, path: &str) -> (StatusCode, Value) {
 #[tokio::test]
 async fn health_reports_the_wait_and_data_routes_are_gated() {
     let deps = inert_deps();
-    deps.readiness.set_phase(Phase::WaitingForNode);
+    deps.readiness.set_phase(StartupPhase::WaitingForNode);
     let app = router::build(deps.app_state());
 
     // Health answers regardless -- the process is up, that is what it reports.
@@ -39,7 +39,7 @@ async fn health_reports_the_wait_and_data_routes_are_gated() {
 #[tokio::test]
 async fn bootstrapping_is_reported_and_still_gated() {
     let deps = inert_deps();
-    deps.readiness.set_phase(Phase::Bootstrapping);
+    deps.readiness.set_phase(StartupPhase::Bootstrapping);
     let app = router::build(deps.app_state());
 
     let (_, body) = get(&app, "/health").await;

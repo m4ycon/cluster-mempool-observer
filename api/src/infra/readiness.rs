@@ -3,39 +3,9 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use shared::api::{HealthReport, NodeReport, StartupPhase};
 use shared::models::GetBlockchainInfoModel;
 use std::sync::{Arc, RwLock};
-
-/// How far startup has got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    /// Node unreachable, still in initial block download, or still loading its mempool.
-    WaitingForNode,
-    /// Node is good; reconciling mempool and blocks.
-    Bootstrapping,
-    /// Bootstrap finished, watchers running.
-    Ready,
-}
-
-/// What the node last told us, or why it did not.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct NodeReport {
-    pub reachable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blocks: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub headers: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verification_progress: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub initial_block_download: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mempool_loaded: Option<bool>,
-}
 
 /// Startup progress, shared between the bootstrap task and the http handlers.
 #[derive(Clone)]
@@ -45,7 +15,7 @@ pub struct Readiness {
 
 #[derive(Debug, Clone)]
 struct Inner {
-    phase: Phase,
+    phase: StartupPhase,
     node: NodeReport,
 }
 
@@ -53,7 +23,7 @@ impl Default for Readiness {
     fn default() -> Self {
         Self {
             inner: Arc::new(RwLock::new(Inner {
-                phase: Phase::WaitingForNode,
+                phase: StartupPhase::WaitingForNode,
                 node: NodeReport::default(),
             })),
         }
@@ -92,18 +62,18 @@ impl Readiness {
         });
     }
 
-    pub fn set_phase(&self, phase: Phase) {
+    pub fn set_phase(&self, phase: StartupPhase) {
         self.write(|inner| inner.phase = phase);
     }
 
     pub fn is_ready(&self) -> bool {
-        self.read(|inner| inner.phase) == Phase::Ready
+        self.read(|inner| inner.phase) == StartupPhase::Ready
     }
 
     pub fn report(&self) -> HealthReport {
         let inner = self.read(|inner| inner.clone());
         HealthReport {
-            ready: inner.phase == Phase::Ready,
+            ready: inner.phase == StartupPhase::Ready,
             phase: inner.phase,
             node: inner.node,
         }
@@ -118,13 +88,6 @@ impl Readiness {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         f(&guard)
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HealthReport {
-    pub ready: bool,
-    pub phase: Phase,
-    pub node: NodeReport,
 }
 
 /// Middleware that rejects data routes until bootstrap has finished.

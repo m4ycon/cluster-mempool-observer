@@ -1,8 +1,9 @@
-use crate::infra::readiness::{HealthReport, Readiness};
+use crate::infra::readiness::Readiness;
 use crate::infra::state::AppRouter;
 use axum::Json;
 use axum::extract::State;
 use axum::routing::get;
+use shared::api::HealthReport;
 
 pub trait HealthControllerRouter {
     fn add_health_routes(self) -> Self;

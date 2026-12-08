@@ -3,7 +3,6 @@ use crate::mocks::{MockBlockRetriever, MockClusterRetriever};
 use crate::postgres::{inert_pool, isolated_pool};
 use api::db::{DbPool, Repos};
 use api::infra::deps::Deps;
-use api::infra::readiness::Phase;
 use api::services::block::BlockService;
 use api::services::cluster::ClusterService;
 use api::services::gauge_sample::GaugeSampleService;
@@ -11,6 +10,7 @@ use bitcoind::BitcoinD;
 use observer::clients::Clients;
 use observer::clients::rpc_client::RpcClient;
 use observer::infra::config::{Config, RpcConfig, ZmqConfig};
+use shared::api::StartupPhase;
 use shared::models::{GetBlockModel, GetMempoolClusterModel};
 use shared::snapshot::ActiveCluster;
 use std::collections::HashSet;
@@ -39,7 +39,7 @@ pub fn inert_rpc() -> RpcClient {
 /// Marks a container as past startup, so the router's readiness gate lets data
 /// routes through. Tests stand in for an api that has already bootstrapped.
 fn ready(deps: Deps) -> Deps {
-    deps.readiness.set_phase(Phase::Ready);
+    deps.readiness.set_phase(StartupPhase::Ready);
     deps
 }
 

@@ -179,6 +179,52 @@ pub struct SystemEvent {
     pub created_at: OffsetDateTime,
 }
 
+/// How far the api's startup has got, as `/health` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = TS_EXPORT_DIR)]
+pub enum StartupPhase {
+    /// Node unreachable, still in initial block download, or still loading its mempool.
+    WaitingForNode,
+    /// Node is good; reconciling mempool and blocks.
+    Bootstrapping,
+    /// Bootstrap finished, watchers running.
+    Ready,
+}
+
+/// What the node last told us, or why it did not.
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(export, export_to = TS_EXPORT_DIR)]
+pub struct NodeReport {
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub blocks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub headers: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verification_progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub initial_block_download: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mempool_loaded: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = TS_EXPORT_DIR)]
+pub struct HealthReport {
+    pub ready: bool,
+    pub phase: StartupPhase,
+    pub node: NodeReport,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

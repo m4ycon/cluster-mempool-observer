@@ -1,11 +1,11 @@
 #![cfg(feature = "db_integration_tests")]
 
 use api::db::TransactionRepository;
-use api::infra::readiness::Phase;
 use api::infra::router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
+use shared::api::StartupPhase;
 use testkit::deps::{deps, inert_deps};
 use testkit::fixtures::{TxFixture, hex_txid};
 use testkit::postgres::isolated_pool;
@@ -157,7 +157,7 @@ async fn an_invalid_txid_is_rejected() {
 #[tokio::test]
 async fn an_unready_app_gates_the_route() {
     let deps = inert_deps();
-    deps.readiness.set_phase(Phase::WaitingForNode);
+    deps.readiness.set_phase(StartupPhase::WaitingForNode);
     let app = router::build(deps.app_state());
 
     let (status, _) = get(&app, &format!("/transactions?txids={}", hex_txid("a"))).await;

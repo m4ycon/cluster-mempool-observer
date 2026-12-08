@@ -6,9 +6,9 @@ use api::infra::config::ApiConfig;
 use api::infra::deps::Deps;
 use api::infra::lifecycle;
 use api::infra::node_wait;
-use api::infra::readiness::Phase;
 use observer::clients::Clients;
 use observer::retrievers::{ChainRpcRetriever, MempoolRpcRetriever};
+use shared::api::StartupPhase;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
@@ -100,11 +100,11 @@ async fn run(cfg: ApiConfig) {
         )
         .await;
 
-        readiness.set_phase(Phase::Bootstrapping);
+        readiness.set_phase(StartupPhase::Bootstrapping);
         bootstrap_service
             .run(&bootstrap_cfg, clients, feerate_diagram_snapshot)
             .await;
-        readiness.set_phase(Phase::Ready);
+        readiness.set_phase(StartupPhase::Ready);
         tracing::info!("bootstrap complete, serving data routes");
 
         let gauge_sample_service = deps.gauge_sample_service();
