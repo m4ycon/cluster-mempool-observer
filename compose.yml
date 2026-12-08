@@ -26,6 +26,7 @@ services:
       -c log_rotation_age=1d
       -c log_lock_waits=on
       -c log_connections=on
+      -c shared_buffers=1GB
     environment:
       POSTGRES_USER: ${DB_USER:-mempool}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-devpassword}
