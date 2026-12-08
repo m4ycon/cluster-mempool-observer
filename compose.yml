@@ -26,6 +26,9 @@ services:
       -c log_rotation_age=1d
       -c log_lock_waits=on
       -c log_connections=on
+      -c log_min_duration_statement=10s
+      -c log_parameter_max_length=0
+      -c track_io_timing=on
       -c shared_buffers=1GB
     environment:
       POSTGRES_USER: ${DB_USER:-mempool}
