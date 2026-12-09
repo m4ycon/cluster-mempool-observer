@@ -205,7 +205,7 @@ impl<BR: BlockRetriever, CR: ClusterRetriever> BlockService<BR, CR> {
 
         // confirm clusters those txs belonged to
         self.cluster_service
-            .confirm_mined(&txids, &fees, &weights, confirmed_at)
+            .confirm_mined(&txids, &fees, &weights, confirmed_at, None)
             .await;
 
         // announce the new chain tip

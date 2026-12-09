@@ -123,6 +123,7 @@ fn confirm_mined_seconds_records_both_stages() {
                 &Default::default(),
                 &Default::default(),
                 time::OffsetDateTime::UNIX_EPOCH,
+                None,
             )
             .await;
     });
@@ -147,6 +148,7 @@ fn confirm_mined_stage_seconds_times_a_failed_lookup_and_skips_the_rest() {
                 &Default::default(),
                 &Default::default(),
                 time::OffsetDateTime::UNIX_EPOCH,
+                None,
             )
             .await;
     });

@@ -539,7 +539,8 @@ async fn full_confirm_closes_without_a_new_version() {
     let fees = HashMap::from([("a".to_string(), 800i64), ("b".to_string(), 700i64)]);
     let weights = HashMap::from([("a".to_string(), TX_WEIGHT), ("b".to_string(), TX_WEIGHT)]);
     let mined: Vec<String> = txids(&["a", "b"]);
-    svc.confirm_mined(&mined, &fees, &weights, fixed_time())
+    let closed_at = fixed_time() + time::Duration::seconds(30);
+    svc.confirm_mined(&mined, &fees, &weights, fixed_time(), Some(closed_at))
         .await;
 
     let confirmed = repos
@@ -551,7 +552,7 @@ async fn full_confirm_closes_without_a_new_version() {
         .expect("row");
     assert_eq!(confirmed.status, ClusterStatus::Confirmed);
     assert_eq!(confirmed.confirmed_at, Some(fixed_time()));
-    assert!(confirmed.closed_at.is_some());
+    assert_eq!(confirmed.closed_at, Some(closed_at));
     assert_eq!(confirmed.version, 1);
     assert_eq!(
         members(&confirmed),
@@ -562,7 +563,7 @@ async fn full_confirm_closes_without_a_new_version() {
 
     // re-confirming changes nothing
     let rows_before = chunk_rows(&pool).await.len();
-    svc.confirm_mined(&mined, &fees, &weights, fixed_time())
+    svc.confirm_mined(&mined, &fees, &weights, fixed_time(), Some(fixed_time()))
         .await;
     assert_eq!(chunk_rows(&pool).await.len(), rows_before);
     let again = repos
@@ -601,10 +602,11 @@ async fn confirm_many_closes_each_cluster() {
     let ab = insert_cluster(&repos, &["a", "b"]).await;
     let c = insert_cluster(&repos, &["c"]).await;
     let empty = insert_cluster(&repos, &[]).await;
+    let closed_at = fixed_time() + time::Duration::seconds(30);
 
     let confirmed = repos
         .cluster_membership
-        .confirm_many(&[c, empty, ab], fixed_time())
+        .confirm_many(&[c, empty, ab], fixed_time(), closed_at)
         .await
         .expect("confirm_many");
     assert_eq!(confirmed, 3);
@@ -617,7 +619,7 @@ async fn confirm_many_closes_each_cluster() {
     {
         assert_eq!(row.status, ClusterStatus::Confirmed, "cluster {}", row.id);
         assert_eq!(row.confirmed_at, Some(fixed_time()), "cluster {}", row.id);
-        assert!(row.closed_at.is_some(), "cluster {}", row.id);
+        assert_eq!(row.closed_at, Some(closed_at), "cluster {}", row.id);
         assert_eq!(row.version, 1, "cluster {}", row.id);
     }
     assert_live_matches_state(&repos, &pool).await;
@@ -632,7 +634,7 @@ async fn confirm_many_leaves_an_already_confirmed_cluster_alone() {
     let earlier = fixed_time() - time::Duration::minutes(10);
     repos
         .cluster_membership
-        .confirm_many(&[ab], earlier)
+        .confirm_many(&[ab], earlier, earlier)
         .await
         .expect("confirm");
     let first = repos
@@ -645,7 +647,7 @@ async fn confirm_many_leaves_an_already_confirmed_cluster_alone() {
 
     let confirmed = repos
         .cluster_membership
-        .confirm_many(&[ab, c], fixed_time())
+        .confirm_many(&[ab, c], fixed_time(), fixed_time())
         .await
         .expect("confirm_many");
     assert_eq!(confirmed, 1);
@@ -673,6 +675,7 @@ async fn trim_and_confirm_many_closes_a_version_of_only_the_given_chunks() {
 
     let mined_abc = vec![chunk(&["a"], 50, TX_WEIGHT as u64)];
     let mined_de = vec![chunk(&["e"], 70, TX_WEIGHT as u64)];
+    let closed_at = fixed_time() + time::Duration::seconds(30);
     let newly_confirmed = repos
         .cluster_membership
         .trim_and_confirm_many(
@@ -687,6 +690,7 @@ async fn trim_and_confirm_many_closes_a_version_of_only_the_given_chunks() {
                 },
             ],
             fixed_time(),
+            closed_at,
         )
         .await
         .expect("trim_and_confirm_many");
@@ -709,6 +713,7 @@ async fn trim_and_confirm_many_closes_a_version_of_only_the_given_chunks() {
         assert_eq!(row.total_fee, fee);
         assert_eq!(row.status, ClusterStatus::Confirmed);
         assert_eq!(row.confirmed_at, Some(fixed_time()));
+        assert_eq!(row.closed_at, Some(closed_at));
         assert_eq!(
             versions(&rows, id),
             vec![vec![before], vec![txids(&[mined])]]
@@ -779,7 +784,7 @@ async fn confirming_never_relabels_an_evicted_cluster() {
 
     let confirmed = repos
         .cluster_membership
-        .confirm_many(&[ab], fixed_time())
+        .confirm_many(&[ab], fixed_time(), fixed_time())
         .await
         .expect("confirm_many");
     let trimmed = repos
@@ -789,6 +794,7 @@ async fn confirming_never_relabels_an_evicted_cluster() {
                 cluster_id: ab,
                 chunks: &[chunk(&["a"], 500, 400)],
             }],
+            fixed_time(),
             fixed_time(),
         )
         .await
@@ -886,8 +892,15 @@ async fn partial_confirm_closes_a_version_of_the_mined_members() {
 
     let fees = HashMap::from([("a".to_string(), 600i64), ("b".to_string(), 400i64)]);
     let weights = HashMap::from([("a".to_string(), TX_WEIGHT), ("b".to_string(), TX_WEIGHT)]);
-    svc.confirm_mined(&txids(&["a", "b"]), &fees, &weights, fixed_time())
-        .await;
+    let closed_at = fixed_time() + time::Duration::seconds(30);
+    svc.confirm_mined(
+        &txids(&["a", "b"]),
+        &fees,
+        &weights,
+        fixed_time(),
+        Some(closed_at),
+    )
+    .await;
 
     let confirmed = repos
         .cluster
@@ -897,6 +910,7 @@ async fn partial_confirm_closes_a_version_of_the_mined_members() {
         .pop()
         .expect("row");
     assert_eq!(confirmed.status, ClusterStatus::Confirmed);
+    assert_eq!(confirmed.closed_at, Some(closed_at));
     assert_eq!(confirmed.version, 2);
     assert_eq!(
         confirmed.chunks,
@@ -947,8 +961,14 @@ async fn partial_confirm_keeps_wholly_mined_chunks_as_the_node_valued_them() {
     // base fees and raw weights, unlike the node's chunk values
     let fees = HashMap::from([("a".to_string(), 700i64), ("c".to_string(), 250i64)]);
     let weights = HashMap::from([("a".to_string(), 560i64), ("c".to_string(), 570i64)]);
-    svc.confirm_mined(&txids(&["a", "c"]), &fees, &weights, fixed_time())
-        .await;
+    svc.confirm_mined(
+        &txids(&["a", "c"]),
+        &fees,
+        &weights,
+        fixed_time(),
+        Some(fixed_time()),
+    )
+    .await;
 
     let confirmed = repos
         .cluster
@@ -1011,8 +1031,14 @@ async fn partial_confirm_values_the_mined_part_of_a_split_chunk_by_the_block() {
 
     let fees = HashMap::from([("a".to_string(), 700i64), ("b".to_string(), 450i64)]);
     let weights = HashMap::from([("a".to_string(), 560i64), ("b".to_string(), 580i64)]);
-    svc.confirm_mined(&txids(&["a", "b"]), &fees, &weights, fixed_time())
-        .await;
+    svc.confirm_mined(
+        &txids(&["a", "b"]),
+        &fees,
+        &weights,
+        fixed_time(),
+        Some(fixed_time()),
+    )
+    .await;
 
     let confirmed = repos
         .cluster
@@ -1250,8 +1276,14 @@ async fn eviction_skips_confirmed_clusters() {
     svc.sync_clusters_for(&["a".into()], &[]).await;
     let fees = HashMap::from([("a".to_string(), 800i64), ("b".to_string(), 700i64)]);
     let weights = HashMap::from([("a".to_string(), TX_WEIGHT), ("b".to_string(), TX_WEIGHT)]);
-    svc.confirm_mined(&txids(&["a", "b"]), &fees, &weights, fixed_time())
-        .await;
+    svc.confirm_mined(
+        &txids(&["a", "b"]),
+        &fees,
+        &weights,
+        fixed_time(),
+        Some(fixed_time()),
+    )
+    .await;
     let rows_before = chunk_rows(&pool).await.len();
     let before = repos
         .cluster

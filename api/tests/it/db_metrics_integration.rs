@@ -247,8 +247,14 @@ async fn confirm_mined_metrics(clusters: &[&[&str]], mined: &[&str]) -> String {
     let mined: Vec<String> = mined.iter().map(|txid| txid.to_string()).collect();
     let (recorder, handle) = local_recorder();
     let guard = metrics::set_default_local_recorder(&recorder);
-    svc.confirm_mined(&mined, &HashMap::new(), &HashMap::new(), fixed_time())
-        .await;
+    svc.confirm_mined(
+        &mined,
+        &HashMap::new(),
+        &HashMap::new(),
+        fixed_time(),
+        Some(fixed_time()),
+    )
+    .await;
     drop(guard);
 
     handle.run_upkeep();

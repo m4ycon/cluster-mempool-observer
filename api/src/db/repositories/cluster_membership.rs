@@ -321,6 +321,7 @@ impl ClusterMembershipRepository {
         &self,
         ids: &[i64],
         confirmed_at: OffsetDateTime,
+        closed_at: OffsetDateTime,
     ) -> RepoResult<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -328,7 +329,7 @@ impl ClusterMembershipRepository {
 
         query(&self.pool, REPO_LABEL, "confirm_many", async |conn| {
             conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-                Self::confirm_many_in(conn, ids, confirmed_at).await
+                Self::confirm_many_in(conn, ids, confirmed_at, closed_at).await
             })
             .await
         })
@@ -339,6 +340,7 @@ impl ClusterMembershipRepository {
         conn: &mut AsyncPgConnection,
         ids: &[i64],
         confirmed_at: OffsetDateTime,
+        closed_at: OffsetDateTime,
     ) -> Result<usize, diesel::result::Error> {
         // id order, so two writers locking overlapping sets cannot deadlock
         let pending: Vec<i64> = clusters::table
@@ -357,7 +359,7 @@ impl ClusterMembershipRepository {
             .set((
                 clusters::confirmed_at.eq(confirmed_at),
                 clusters::status.eq(ClusterStatus::Confirmed),
-                clusters::closed_at.eq(now),
+                clusters::closed_at.eq(closed_at),
             ))
             .execute(conn)
             .await?;
@@ -374,6 +376,7 @@ impl ClusterMembershipRepository {
         &self,
         updates: &[ClusterVersionUpdate<'_>],
         confirmed_at: OffsetDateTime,
+        closed_at: OffsetDateTime,
     ) -> RepoResult<usize> {
         if updates.is_empty() {
             return Ok(0);
@@ -392,7 +395,7 @@ impl ClusterMembershipRepository {
                     for update in &updates {
                         Self::replace_chunks_in(conn, update, false).await?;
                     }
-                    Self::confirm_many_in(conn, &ids, confirmed_at).await
+                    Self::confirm_many_in(conn, &ids, confirmed_at, closed_at).await
                 })
                 .await
             },

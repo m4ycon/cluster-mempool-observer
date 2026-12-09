@@ -177,13 +177,16 @@ fn cluster_membership_repository_labels_every_call_site() {
             })
             .await;
         let _ = repo.mark_evicted(&[1]).await;
-        let _ = repo.confirm_many(&[1], OffsetDateTime::UNIX_EPOCH).await;
+        let _ = repo
+            .confirm_many(&[1], OffsetDateTime::UNIX_EPOCH, OffsetDateTime::UNIX_EPOCH)
+            .await;
         let _ = repo
             .trim_and_confirm_many(
                 &[ClusterVersionUpdate {
                     cluster_id: 1,
                     chunks: &chunks,
                 }],
+                OffsetDateTime::UNIX_EPOCH,
                 OffsetDateTime::UNIX_EPOCH,
             )
             .await;

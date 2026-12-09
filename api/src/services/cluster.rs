@@ -264,11 +264,18 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         fees: &HashMap<String, i64>,
         weights: &HashMap<String, i64>,
         confirmed_at: OffsetDateTime,
+        received_at: Option<OffsetDateTime>,
     ) {
         let changes = timed_async_with(
             CLUSTER_CONFIRM_MINED_SECONDS,
             &[("stage", "reconcile")],
-            self.confirm_mined_inner(&MinedBlock::new(txids, fees, weights, confirmed_at)),
+            self.confirm_mined_inner(&MinedBlock::new(
+                txids,
+                fees,
+                weights,
+                confirmed_at,
+                received_at,
+            )),
         )
         .await;
         timed_async_with(
@@ -299,10 +306,11 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         let full_ids: Vec<i64> = full.iter().map(|cluster| cluster.id).collect();
         if !full_ids.is_empty() {
             match confirm_full
-                .time(
-                    self.cluster_membership_repository
-                        .confirm_many(&full_ids, block.confirmed_at),
-                )
+                .time(self.cluster_membership_repository.confirm_many(
+                    &full_ids,
+                    block.confirmed_at,
+                    block.closed_at,
+                ))
                 .await
             {
                 Ok(_) => {
@@ -325,10 +333,11 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             let updates: Vec<ClusterVersionUpdate> =
                 trims.iter().map(MinedTrim::as_update).collect();
             match confirm_partial
-                .time(
-                    self.cluster_membership_repository
-                        .trim_and_confirm_many(&updates, block.confirmed_at),
-                )
+                .time(self.cluster_membership_repository.trim_and_confirm_many(
+                    &updates,
+                    block.confirmed_at,
+                    block.closed_at,
+                ))
                 .await
             {
                 Ok(_) => {
@@ -631,6 +640,7 @@ struct MinedBlock<'a> {
     fees: &'a HashMap<String, i64>,
     weights: &'a HashMap<String, i64>,
     confirmed_at: OffsetDateTime,
+    closed_at: OffsetDateTime,
 }
 
 impl<'a> MinedBlock<'a> {
@@ -639,6 +649,7 @@ impl<'a> MinedBlock<'a> {
         fees: &'a HashMap<String, i64>,
         weights: &'a HashMap<String, i64>,
         confirmed_at: OffsetDateTime,
+        received_at: Option<OffsetDateTime>,
     ) -> Self {
         Self {
             txids,
@@ -646,6 +657,7 @@ impl<'a> MinedBlock<'a> {
             fees,
             weights,
             confirmed_at,
+            closed_at: received_at.unwrap_or_else(OffsetDateTime::now_utc),
         }
     }
 
@@ -737,7 +749,13 @@ impl MinedTxs {
     }
 
     fn as_mined_block(&self) -> MinedBlock<'_> {
-        MinedBlock::new(&self.txids, &self.fees, &self.weights, self.confirmed_at)
+        MinedBlock::new(
+            &self.txids,
+            &self.fees,
+            &self.weights,
+            self.confirmed_at,
+            None,
+        )
     }
 }
 

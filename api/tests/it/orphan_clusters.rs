@@ -104,8 +104,14 @@ async fn a_block_mining_every_member_confirms_the_cluster() {
 
     let fees = HashMap::from([("a".to_string(), TX_FEE), ("b".to_string(), TX_FEE)]);
     let weights = HashMap::from([("a".to_string(), TX_WEIGHT), ("b".to_string(), TX_WEIGHT)]);
-    svc.confirm_mined(&["a".into(), "b".into()], &fees, &weights, fixed_time())
-        .await;
+    svc.confirm_mined(
+        &["a".into(), "b".into()],
+        &fees,
+        &weights,
+        fixed_time(),
+        Some(fixed_time()),
+    )
+    .await;
 
     assert!(
         repos
@@ -358,7 +364,13 @@ async fn a_cluster_with_one_member_evicted_and_the_other_mined_confirms_as_the_m
     let fees = HashMap::from([("x".to_string(), TX_FEE)]);
     let weights = HashMap::from([("x".to_string(), TX_WEIGHT)]);
     deps.cluster_service()
-        .confirm_mined(&["x".into()], &fees, &weights, fixed_time())
+        .confirm_mined(
+            &["x".into()],
+            &fees,
+            &weights,
+            fixed_time(),
+            Some(fixed_time()),
+        )
         .await;
 
     deps.mempool_ledger.submit_authoritative(HashSet::new());
@@ -461,7 +473,13 @@ async fn a_survivor_the_node_still_groups_keeps_the_cluster_and_confirms_it_alon
     let fees = HashMap::from([("x".to_string(), TX_FEE)]);
     let weights = HashMap::from([("x".to_string(), TX_WEIGHT)]);
     deps.cluster_service()
-        .confirm_mined(&["x".into()], &fees, &weights, fixed_time())
+        .confirm_mined(
+            &["x".into()],
+            &fees,
+            &weights,
+            fixed_time(),
+            Some(fixed_time()),
+        )
         .await;
 
     let confirmed = deps
@@ -531,7 +549,13 @@ async fn a_mined_member_flushed_before_its_block_is_applied_closes_the_cluster_a
     let fees = HashMap::from([("x".to_string(), TX_FEE)]);
     let weights = HashMap::from([("x".to_string(), TX_WEIGHT)]);
     deps.cluster_service()
-        .confirm_mined(&["x".into()], &fees, &weights, fixed_time())
+        .confirm_mined(
+            &["x".into()],
+            &fees,
+            &weights,
+            fixed_time(),
+            Some(fixed_time()),
+        )
         .await;
 
     let closed = deps

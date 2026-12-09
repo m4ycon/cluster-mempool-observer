@@ -142,7 +142,7 @@ async fn a_cluster_closed_after_the_instant_counts_at_the_version_then_current()
     replace(&repos, id, &[chunk(&["a"], 100, 400)]).await;
     repos
         .cluster_membership
-        .confirm_many(&[id], secs(0))
+        .confirm_many(&[id], secs(0), secs(0))
         .await
         .expect("confirm");
     set_version_created_at(&pool, id, 1, secs(-60)).await;

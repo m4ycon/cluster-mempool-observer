@@ -500,7 +500,7 @@ async fn excludes_a_confirmed_cluster_that_still_holds_its_txids() {
     // confirm
     repos
         .cluster_membership
-        .confirm_many(&[cluster.id], fixed_time())
+        .confirm_many(&[cluster.id], fixed_time(), fixed_time())
         .await
         .expect("confirm");
     let confirmed = repos
@@ -614,7 +614,7 @@ async fn find_by_txid_prefers_the_cluster_that_closed_last() {
         .expect("absorb");
     repos
         .cluster_membership
-        .confirm_many(&[keeper.id], fixed_time())
+        .confirm_many(&[keeper.id], fixed_time(), fixed_time())
         .await
         .expect("confirm");
     // pinned, so the order does not hang on the local clock
