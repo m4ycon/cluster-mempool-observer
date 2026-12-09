@@ -3,15 +3,15 @@
 //! A block event triggers a catch-up from our highest block to the node's tip,
 //! rather than applying just the block it names. See issue #15.
 
-use api::db::DbPool;
 use api::db::schema::{blocks, transactions};
+use api::db::{DbPool, Repos};
 use api::services::block::BlockService;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use shared::events::BlockConnectedEvent;
 use shared::models::GetBlockModel;
 use testkit::deps::deps;
-use testkit::fixtures::BlockFixture;
+use testkit::fixtures::{BlockFixture, ClusterFixture, fixed_time};
 use testkit::metrics::{assert_no_series, assert_series, local_recorder};
 use testkit::mocks::{MockBlockRetriever, MockClusterRetriever};
 use testkit::postgres::isolated_pool;
@@ -27,7 +27,7 @@ fn chain(heights: std::ops::RangeInclusive<i64>) -> Vec<GetBlockModel> {
 }
 
 fn event(hash: &str) -> BlockConnectedEvent {
-    BlockConnectedEvent { hash: hash.into() }
+    BlockConnectedEvent::new(hash)
 }
 
 fn service(
@@ -58,6 +58,26 @@ async fn confirmed_in(pool: &DbPool, txid: &str) -> Option<String> {
         .first(&mut conn)
         .await
         .expect("load tx")
+}
+
+async fn insert_singleton(repos: &Repos, txid: &str) -> i64 {
+    repos
+        .cluster_membership
+        .insert_with_members(&ClusterFixture::new(&[txid]).build_new_cluster())
+        .await
+        .expect("insert cluster")
+        .id
+}
+
+async fn closed_at(repos: &Repos, cluster_id: i64) -> Option<time::OffsetDateTime> {
+    repos
+        .cluster
+        .find_by_ids(&[cluster_id])
+        .await
+        .expect("load cluster")
+        .pop()
+        .expect("cluster row")
+        .closed_at
 }
 
 /// Runs `f` against a fresh recorder and returns the rendered scrape payload.
@@ -91,6 +111,35 @@ async fn an_event_backfills_the_heights_whose_notifications_were_lost() {
         retriever.blocks_fetched(),
         vec!["blk100", "blk101", "blk102"],
         "applied in height order"
+    );
+}
+
+#[tokio::test]
+async fn only_the_arrived_block_closes_its_clusters_at_its_arrival() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let retriever = MockBlockRetriever::with_blocks(chain(100..=102));
+    let service = service(&pool, &retriever);
+    service
+        .apply_block(event("blk100"))
+        .await
+        .expect("seed 100");
+    let backfilled = insert_singleton(&repos, "tx101").await;
+    let arrived = insert_singleton(&repos, "tx102").await;
+
+    let arrived_event = BlockConnectedEvent {
+        received_at: Some(fixed_time()),
+        ..event("blk102")
+    };
+    service
+        .persist_blocks_and_txs(futures::stream::iter([arrived_event]))
+        .await;
+
+    assert_eq!(closed_at(&repos, arrived).await, Some(fixed_time()));
+    let backfilled_closed_at = closed_at(&repos, backfilled).await.expect("closed");
+    assert!(
+        backfilled_closed_at > fixed_time(),
+        "101 has no arrival of its own, so it closes when confirmed"
     );
 }
 

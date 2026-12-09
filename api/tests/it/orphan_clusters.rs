@@ -975,9 +975,7 @@ async fn a_cluster_its_block_already_confirmed_is_untouched_by_the_flush_of_its_
 
     retriever.set_clusters(vec![]);
     deps.block_service()
-        .apply_block(BlockConnectedEvent {
-            hash: "block-1".into(),
-        })
+        .apply_block(BlockConnectedEvent::new("block-1"))
         .await
         .expect("apply block");
     let before = deps

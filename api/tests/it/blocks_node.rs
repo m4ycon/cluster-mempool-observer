@@ -26,9 +26,7 @@ async fn applies_a_real_mined_block_end_to_end() {
     let mined_hash = generated.0.into_iter().next().expect("one block hash");
 
     service
-        .apply_block(BlockConnectedEvent {
-            hash: mined_hash.clone(),
-        })
+        .apply_block(BlockConnectedEvent::new(mined_hash.clone()))
         .await
         .expect("apply block");
 

@@ -75,9 +75,7 @@ async fn persists_block_and_confirms_new_and_existing_txs() {
         .build();
     let before_apply = OffsetDateTime::now_utc();
     block_service(pool.clone(), vec![block], vec![])
-        .apply_block(BlockConnectedEvent {
-            hash: "blk1".into(),
-        })
+        .apply_block(BlockConnectedEvent::new("blk1"))
         .await
         .expect("apply block");
 
@@ -171,7 +169,7 @@ async fn fully_mined_cluster_is_confirmed() {
         .with_txs(&[("a", 100), ("b", 200)])
         .build();
     block_service(pool.clone(), vec![block], vec![])
-        .apply_block(BlockConnectedEvent { hash: "blk".into() })
+        .apply_block(BlockConnectedEvent::new("blk"))
         .await
         .expect("apply block");
 
@@ -226,7 +224,7 @@ async fn partially_mined_cluster_splits() {
                 .build(),
         ],
     )
-    .apply_block(BlockConnectedEvent { hash: "blk".into() })
+    .apply_block(BlockConnectedEvent::new("blk"))
     .await
     .expect("apply block");
 
@@ -305,7 +303,7 @@ async fn each_partly_mined_cluster_of_a_block_splits() {
             ClusterFixture::new(&["d"]).build(),
         ],
     )
-    .apply_block(BlockConnectedEvent { hash: "blk".into() })
+    .apply_block(BlockConnectedEvent::new("blk"))
     .await
     .expect("apply block");
 
@@ -362,7 +360,7 @@ async fn mined_mempool_txs_get_remove_confirmed_delta() {
     reconciler.tick().await; // writes the add_mempool row
 
     deps.block_service()
-        .apply_block(BlockConnectedEvent { hash: "blk".into() })
+        .apply_block(BlockConnectedEvent::new("blk"))
         .await
         .expect("apply block");
     reconciler.tick().await; // flushes the remove apply_block's assert_absent queued
@@ -410,7 +408,7 @@ async fn mined_tx_already_removed_gets_no_second_remove() {
     reconciler.tick().await;
 
     deps.block_service()
-        .apply_block(BlockConnectedEvent { hash: "blk".into() })
+        .apply_block(BlockConnectedEvent::new("blk"))
         .await
         .expect("apply block");
     reconciler.tick().await;
@@ -450,7 +448,7 @@ async fn the_gate_is_held_for_the_whole_of_apply_block() {
 
     let applying = tokio::spawn(async move {
         block_service
-            .apply_block(BlockConnectedEvent { hash: "blk".into() })
+            .apply_block(BlockConnectedEvent::new("blk"))
             .await
             .expect("apply block");
     });
@@ -478,9 +476,7 @@ async fn the_gate_reopens_when_apply_block_bails_on_an_unretrievable_block() {
 
     // unknown hash: get_block errors and apply_block returns early
     deps.block_service()
-        .apply_block(BlockConnectedEvent {
-            hash: "never-heard-of-it".into(),
-        })
+        .apply_block(BlockConnectedEvent::new("never-heard-of-it"))
         .await
         .expect_err("the block is unknown to the node");
 
@@ -526,7 +522,7 @@ async fn a_block_whose_confirmations_fail_leaves_no_row_behind() {
     let gate = deps.block_gate.clone();
 
     deps.block_service()
-        .apply_block(BlockConnectedEvent { hash: "blk".into() })
+        .apply_block(BlockConnectedEvent::new("blk"))
         .await
         .expect_err("the confirmation write must fail");
 
@@ -562,7 +558,7 @@ async fn persists_a_block_past_the_bind_param_cap() {
     let block = BlockFixture::new("big", 100).with_txs(&txs).build();
 
     block_service(pool.clone(), vec![block], vec![])
-        .apply_block(BlockConnectedEvent { hash: "big".into() })
+        .apply_block(BlockConnectedEvent::new("big"))
         .await
         .expect("apply block");
 

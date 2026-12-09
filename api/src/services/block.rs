@@ -77,14 +77,18 @@ impl<BR: BlockRetriever, CR: ClusterRetriever> BlockService<BR, CR> {
         S: Stream<Item = BlockConnectedEvent>,
     {
         let mut stream = std::pin::pin!(stream);
-        while stream.next().await.is_some() {
-            self.sync_missing_blocks().await;
+        while let Some(event) = stream.next().await {
+            self.sync_blocks(Some(&event)).await;
         }
     }
 
     pub async fn sync_missing_blocks(&self) {
+        self.sync_blocks(None).await;
+    }
+
+    async fn sync_blocks(&self, arrival: Option<&BlockConnectedEvent>) {
         let mut attempts: u32 = 0;
-        while let Err(e) = self.catch_up().await {
+        while let Err(e) = self.catch_up(arrival).await {
             metrics::counter!(BLOCK_SYNC_FAILURES_TOTAL, "source" => e.source_label()).increment(1);
             let backoff = catch_up_backoff(attempts);
             tracing::warn!("block sync: retrying in {backoff:?}");
@@ -96,7 +100,7 @@ impl<BR: BlockRetriever, CR: ClusterRetriever> BlockService<BR, CR> {
 
     /// Applies every height between our highest block and the node's tip, in
     /// order, stopping at the first that fails.
-    async fn catch_up(&self) -> Result<(), BlockSyncError> {
+    async fn catch_up(&self, arrival: Option<&BlockConnectedEvent>) -> Result<(), BlockSyncError> {
         // The chain can advance while we sync, so we re-read the tip
         // after each pass and keep going until we've caught up to the live tip
         loop {
@@ -136,13 +140,17 @@ impl<BR: BlockRetriever, CR: ClusterRetriever> BlockService<BR, CR> {
                     .inspect_err(|e| {
                         tracing::error!("block sync: failed to get hash for height {height}: {e}")
                     })?;
-                self.apply_block(BlockConnectedEvent { hash: hash.clone() })
-                    .await
-                    .inspect_err(|e| {
-                        tracing::error!(
-                            "block sync: failed to apply {hash} at height {height}: {e}"
-                        )
-                    })?;
+                let received_at = arrival
+                    .filter(|arrival| arrival.hash == hash)
+                    .and_then(|arrival| arrival.received_at);
+                self.apply_block(BlockConnectedEvent {
+                    hash: hash.clone(),
+                    received_at,
+                })
+                .await
+                .inspect_err(|e| {
+                    tracing::error!("block sync: failed to apply {hash} at height {height}: {e}")
+                })?;
                 if backfilling {
                     metrics::counter!(BLOCK_BACKFILLED_TOTAL).increment(1);
                 }
@@ -205,7 +213,7 @@ impl<BR: BlockRetriever, CR: ClusterRetriever> BlockService<BR, CR> {
 
         // confirm clusters those txs belonged to
         self.cluster_service
-            .confirm_mined(&txids, &fees, &weights, confirmed_at, None)
+            .confirm_mined(&txids, &fees, &weights, confirmed_at, event.received_at)
             .await;
 
         // announce the new chain tip

@@ -76,6 +76,20 @@ impl std::fmt::Debug for ClusterDeltaEvent {
 #[ts(export, export_to = TS_EXPORT_DIR)]
 pub struct BlockConnectedEvent {
     pub hash: String,
+    /// When the api received the notification; `None` for a block it only
+    /// learned of by catching up.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[ts(type = "string | null")]
+    pub received_at: Option<OffsetDateTime>,
+}
+
+impl BlockConnectedEvent {
+    pub fn new(hash: impl Into<String>) -> Self {
+        Self {
+            hash: hash.into(),
+            received_at: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for BlockConnectedEvent {

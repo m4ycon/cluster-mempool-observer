@@ -252,8 +252,9 @@ pub struct ClusterRow {
     pub total_weight: i64,
     pub total_fee: i64,
     pub first_seen_at: OffsetDateTime,
-    /// Block time, while `closed_at` is when the cluster left `active`, whatever the status.
+    /// The block's header time (nTime), which miners set, so not a clock.
     pub confirmed_at: Option<OffsetDateTime>,
+    /// When the cluster left `active`, whatever the status.
     pub closed_at: Option<OffsetDateTime>,
 }
 

@@ -65,9 +65,7 @@ async fn a_flush_racing_an_in_flight_block_still_labels_the_mined_tx_confirmed()
     let block_service = deps.block_service();
     let applying = tokio::spawn(async move {
         block_service
-            .apply_block(BlockConnectedEvent {
-                hash: "block-hash".to_string(),
-            })
+            .apply_block(BlockConnectedEvent::new("block-hash"))
             .await
             .expect("apply block");
     });
@@ -121,9 +119,7 @@ fn a_flush_already_in_flight_when_a_block_arrives_is_relabelled_confirmed() {
         let block_service = deps.block_service();
         let applying = tokio::spawn(async move {
             block_service
-                .apply_block(BlockConnectedEvent {
-                    hash: "block-hash".to_string(),
-                })
+                .apply_block(BlockConnectedEvent::new("block-hash"))
                 .await
                 .expect("apply block");
         });
@@ -182,9 +178,7 @@ async fn a_flush_between_two_consecutive_blocks_is_not_let_through() {
     let applying = tokio::spawn(async move {
         for hash in ["first", "second"] {
             block_service
-                .apply_block(BlockConnectedEvent {
-                    hash: hash.to_string(),
-                })
+                .apply_block(BlockConnectedEvent::new(hash))
                 .await
                 .expect("apply block");
         }
@@ -223,9 +217,7 @@ async fn a_block_that_cannot_be_retrieved_does_not_strand_the_reconciler() {
 
     // unknown hash, so apply_block bails at the retrieval step
     deps.block_service()
-        .apply_block(BlockConnectedEvent {
-            hash: "never-heard-of-it".to_string(),
-        })
+        .apply_block(BlockConnectedEvent::new("never-heard-of-it"))
         .await
         .expect_err("the block is unknown to the node");
 
@@ -257,9 +249,7 @@ async fn entries_journalled_while_a_block_is_in_flight_are_not_lost() {
     let block_service = deps.block_service();
     let applying = tokio::spawn(async move {
         block_service
-            .apply_block(BlockConnectedEvent {
-                hash: "block-hash".to_string(),
-            })
+            .apply_block(BlockConnectedEvent::new("block-hash"))
             .await
             .expect("apply block");
     });

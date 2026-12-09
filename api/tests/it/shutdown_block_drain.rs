@@ -26,9 +26,7 @@ fn spawn_apply(deps: &MockDeps) -> tokio::task::JoinHandle<()> {
     let block_service = deps.block_service();
     tokio::spawn(async move {
         let _ = block_service
-            .apply_block(BlockConnectedEvent {
-                hash: "blk1".to_string(),
-            })
+            .apply_block(BlockConnectedEvent::new("blk1"))
             .await;
     })
 }

@@ -4,6 +4,7 @@ use crate::watchers::watcher_trait::{Watcher, WatcherZMQ};
 use bitcoincore_zmq::Message;
 use shared::events::BlockConnectedEvent;
 use shared::subjects::Subject;
+use time::OffsetDateTime;
 
 pub struct BlockWatcher {
     zmq: ZmqClient,
@@ -34,6 +35,7 @@ impl WatcherZMQ for BlockWatcher {
         match msg {
             Message::HashBlock(hash, _seq) => Ok(BlockConnectedEvent {
                 hash: hash.to_string(),
+                received_at: Some(OffsetDateTime::now_utc()),
             }),
             _ => Err(ObserverError::InvalidZmqMessage(format!(
                 "unexpected ZMQ message type: {msg:?}"

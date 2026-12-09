@@ -3,4 +3,9 @@
 /**
  * A block connected to the chain tip (via ZMQ `hashblock`)
  */
-export type BlockConnectedEvent = { hash: string, };
+export type BlockConnectedEvent = { hash: string, 
+/**
+ * When the api received the notification; `None` for a block it only
+ * learned of by catching up.
+ */
+received_at: string | null, };
