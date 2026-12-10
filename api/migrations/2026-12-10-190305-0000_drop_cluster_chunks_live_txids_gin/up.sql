@@ -1,0 +1,1 @@
+DROP INDEX cluster_chunks_live_txids_idx;
