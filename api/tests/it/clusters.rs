@@ -2,7 +2,7 @@
 
 use api::db::models::{ClusterStatus, NewCluster};
 use api::db::schema::clusters;
-use api::db::{ACTIVE_IDS_JOIN_MIN_TXIDS, ClusterVersionUpdate, DbPool, Repos};
+use api::db::{ClusterVersionUpdate, DbPool, Repos};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use shared::models::ClusterChunk;
@@ -426,19 +426,13 @@ async fn finds_active_cluster_by_any_single_member() {
         .expect("insert");
 
     for member in ["a", "b"] {
-        for input in lookup_inputs(&[member]) {
-            let ids = repos
-                .cluster
-                .find_active_ids_by_txids(&input)
-                .await
-                .expect("query");
-            assert_eq!(
-                ids,
-                vec![cluster.id],
-                "not found by member {member} among {} txids",
-                input.len()
-            );
-        }
+        let input = txids(&[member]);
+        let ids = repos
+            .cluster
+            .find_active_ids_by_txids(&input)
+            .await
+            .expect("query");
+        assert_eq!(ids, vec![cluster.id], "not found by member {member}");
     }
 }
 
@@ -452,19 +446,17 @@ async fn finds_active_cluster_once_for_several_matching_members() {
         .await
         .expect("insert");
 
-    for input in lookup_inputs(&["a", "b", "c"]) {
-        let ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        assert_eq!(
-            ids,
-            vec![cluster.id],
-            "cluster returned once, not once per matching member, among {} txids",
-            input.len()
-        );
-    }
+    let input = txids(&["a", "b", "c"]);
+    let ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    assert_eq!(
+        ids,
+        vec![cluster.id],
+        "cluster returned once, not once per matching member"
+    );
 }
 
 #[tokio::test]
@@ -482,20 +474,14 @@ async fn finds_every_active_cluster_the_txids_touch() {
     }
     expected.sort();
 
-    for input in lookup_inputs(&["a", "d"]) {
-        let mut ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        ids.sort();
-        assert_eq!(
-            ids,
-            expected,
-            "a cluster missed among {} txids",
-            input.len()
-        );
-    }
+    let input = txids(&["a", "d"]);
+    let mut ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    ids.sort();
+    assert_eq!(ids, expected, "a cluster missed");
 }
 
 #[tokio::test]
@@ -530,18 +516,16 @@ async fn excludes_a_confirmed_cluster_that_still_holds_its_txids() {
         "test setup invalid: confirm must keep the chunks"
     );
 
-    for input in lookup_inputs(&["a"]) {
-        let ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        assert!(
-            ids.is_empty(),
-            "a mined block reopened an already-confirmed cluster, among {} txids",
-            input.len()
-        );
-    }
+    let input = txids(&["a"]);
+    let ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    assert!(
+        ids.is_empty(),
+        "a mined block reopened an already-confirmed cluster"
+    );
 }
 
 #[tokio::test]
@@ -559,18 +543,16 @@ async fn excludes_a_closed_cluster() {
         .await
         .expect("close");
 
-    for input in lookup_inputs(&["a"]) {
-        let ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        assert!(
-            ids.is_empty(),
-            "closed cluster returned by an active lookup among {} txids",
-            input.len()
-        );
-    }
+    let input = txids(&["a"]);
+    let ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    assert!(
+        ids.is_empty(),
+        "closed cluster returned by an active lookup"
+    );
 }
 
 #[tokio::test]
@@ -673,19 +655,13 @@ async fn finds_a_member_of_any_chunk() {
         .await
         .expect("insert");
 
-    for input in lookup_inputs(&["c"]) {
-        let ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        assert_eq!(
-            ids,
-            vec![cluster.id],
-            "member of the second chunk missed among {} txids",
-            input.len()
-        );
-    }
+    let input = txids(&["c"]);
+    let ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    assert_eq!(ids, vec![cluster.id], "member of the second chunk missed");
 }
 
 #[tokio::test]
@@ -706,41 +682,34 @@ async fn excludes_a_member_only_a_past_version_held() {
         .await
         .expect("new version");
 
-    for input in lookup_inputs(&["b"]) {
-        let ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        assert!(
-            ids.is_empty(),
-            "a member only version 1 held was found among {} txids",
-            input.len()
-        );
-    }
-    for input in lookup_inputs(&["a"]) {
-        let ids = repos
-            .cluster
-            .find_active_ids_by_txids(&input)
-            .await
-            .expect("query");
-        assert_eq!(ids, vec![cluster.id], "among {} txids", input.len());
-    }
+    let input = txids(&["b"]);
+    let ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    assert!(ids.is_empty(), "a member only version 1 held was found");
+    let input = txids(&["a"]);
+    let ids = repos
+        .cluster
+        .find_active_ids_by_txids(&input)
+        .await
+        .expect("query");
+    assert_eq!(
+        ids,
+        vec![cluster.id],
+        "the current version's member was missed"
+    );
 }
 
-fn chunk(txids: &[&str]) -> ClusterChunk {
+fn chunk(ids: &[&str]) -> ClusterChunk {
     ClusterChunk {
-        txids: txids.iter().map(|t| t.to_string()).collect(),
-        fee_sats: txids.len() as u64 * TX_FEE as u64,
-        weight: txids.len() as u64 * TX_WEIGHT as u64,
+        txids: txids(ids),
+        fee_sats: ids.len() as u64 * TX_FEE as u64,
+        weight: ids.len() as u64 * TX_WEIGHT as u64,
     }
 }
 
-/// The lookup as given, and padded with misses past the size where the
-/// repository switches to its join form, so each case covers both queries.
-fn lookup_inputs(txids: &[&str]) -> [Vec<String>; 2] {
-    let given: Vec<String> = txids.iter().map(|t| t.to_string()).collect();
-    let mut padded = given.clone();
-    padded.extend((0..ACTIVE_IDS_JOIN_MIN_TXIDS).map(|i| format!("miss-{i}")));
-    [given, padded]
+fn txids(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|s| s.to_string()).collect()
 }

@@ -2,23 +2,13 @@ use super::RepoResult;
 use crate::db::instrument::query;
 use crate::db::models::{ChunkFeeWeightRow, Cluster, ClusterChunkRow, ClusterRow, ClusterStatus};
 use crate::db::pool::DbPool;
-use crate::db::schema::{cluster_chunks, clusters};
+use crate::db::schema::{cluster_chunks, clusters, live_chunk_txids};
 use diesel::prelude::*;
-use diesel::sql_types::{Array, BigInt, Text, Timestamptz};
+use diesel::sql_types::Timestamptz;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use time::OffsetDateTime;
 
 const REPO_LABEL: &str = "cluster";
-
-/// Past this size the planner trades the GIN index for a per-row `&&` filter,
-/// which the join form beats.
-pub const ACTIVE_IDS_JOIN_MIN_TXIDS: usize = 64;
-
-#[derive(QueryableByName)]
-struct ClusterId {
-    #[diesel(sql_type = BigInt)]
-    id: i64,
-}
 
 #[derive(Clone)]
 pub struct ClusterRepository {
@@ -89,31 +79,12 @@ impl ClusterRepository {
             REPO_LABEL,
             "find_active_ids_by_txids",
             async |conn| {
-                if txids.len() < ACTIVE_IDS_JOIN_MIN_TXIDS {
-                    return cluster_chunks::table
-                        .filter(cluster_chunks::txids.overlaps_with(txids))
-                        .filter(cluster_chunks::live)
-                        .select(cluster_chunks::cluster_id)
-                        .distinct()
-                        .load(conn)
-                        .await;
-                }
-
-                // Reaches the live chunks through the active clusters: no index
-                // covers a plain `live` filter, which would read the whole history.
-                let rows: Vec<ClusterId> = diesel::sql_query(
-                    "SELECT DISTINCT c.id \
-                       FROM clusters c \
-                       JOIN cluster_chunks ch \
-                         ON ch.cluster_id = c.id AND ch.version = c.version \
-                      CROSS JOIN LATERAL unnest(ch.txids) AS m(txid) \
-                       JOIN unnest($1) AS b(txid) ON b.txid = m.txid \
-                      WHERE c.status = 'active'",
-                )
-                .bind::<Array<Text>, _>(txids)
-                .load(conn)
-                .await?;
-                Ok(rows.into_iter().map(|row| row.id).collect())
+                live_chunk_txids::table
+                    .filter(live_chunk_txids::txid.eq_any(txids))
+                    .select(live_chunk_txids::cluster_id)
+                    .distinct()
+                    .load(conn)
+                    .await
             },
         )
         .await
