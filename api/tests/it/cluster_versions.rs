@@ -1,7 +1,7 @@
 #![cfg(feature = "db_integration_tests")]
 
 use api::db::models::{ClusterChunkRow, ClusterStatus, NewCluster};
-use api::db::schema::{cluster_chunks, transactions};
+use api::db::schema::{cluster_chunks, live_chunk_txids, transactions};
 use api::db::{ClusterVersionUpdate, DbPool, Repos, TransactionRepository};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -103,6 +103,37 @@ async fn assert_live_matches_state(repos: &Repos, pool: &DbPool) {
             );
         }
     }
+
+    assert_lookup_mirrors_live_chunks(&rows, pool).await;
+}
+
+async fn assert_lookup_mirrors_live_chunks(rows: &[ClusterChunkRow], pool: &DbPool) {
+    let mut expected: Vec<(String, i64, i32, i16)> = rows
+        .iter()
+        .filter(|r| r.live)
+        .flat_map(|r| {
+            r.txids
+                .iter()
+                .map(|txid| (txid.clone(), r.cluster_id, r.version, r.position))
+        })
+        .collect();
+    expected.sort();
+    let mut conn = pool.get().await.expect("conn");
+    let mut lookup: Vec<(String, i64, i32, i16)> = live_chunk_txids::table
+        .select((
+            live_chunk_txids::txid,
+            live_chunk_txids::cluster_id,
+            live_chunk_txids::version,
+            live_chunk_txids::position,
+        ))
+        .load(&mut conn)
+        .await
+        .expect("load live_chunk_txids");
+    lookup.sort();
+    assert_eq!(
+        lookup, expected,
+        "live_chunk_txids drifted from the live chunks"
+    );
 }
 
 async fn cluster_link(pool: &DbPool, txid: &str) -> Option<i64> {

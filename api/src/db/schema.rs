@@ -57,6 +57,15 @@ diesel::table! {
 }
 
 diesel::table! {
+    live_chunk_txids (cluster_id, version, position, txid) {
+        txid -> Text,
+        cluster_id -> Int8,
+        version -> Int4,
+        position -> Int2,
+    }
+}
+
+diesel::table! {
     mempool_counter_samples (sampled_at) {
         sampled_at -> Timestamptz,
         period_secs -> Int8,
@@ -125,6 +134,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     blocks,
     cluster_chunks,
     clusters,
+    live_chunk_txids,
     mempool_counter_samples,
     mempool_deltas,
     mempool_gauge_samples,
