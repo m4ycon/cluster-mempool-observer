@@ -8,7 +8,8 @@ use crate::db::schema::{mempool_deltas, transactions};
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use shared::snapshot::{JournalEntry, distinct_txids};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use time::OffsetDateTime;
 
 const REPO_LABEL: &str = "mempool_ledger";
 
@@ -176,9 +177,13 @@ async fn insert_hollow_transactions(
         .filter(|txid| !existing_txids.contains(txid.as_str()))
         .collect();
 
+    let first_added_at = first_added_at(entries);
     let rows: Vec<NewTransaction> = new_txids
         .iter()
-        .map(|txid| NewTransaction::hollow(txid))
+        .map(|txid| NewTransaction {
+            first_seen_at: first_added_at[txid.as_str()],
+            ..NewTransaction::hollow(txid)
+        })
         .collect();
     let rows = NewTransaction::sorted_by_txid(&rows);
     for chunk in rows.chunks(TRANSACTION_INSERT_CHUNK_SIZE) {
@@ -192,4 +197,18 @@ async fn insert_hollow_transactions(
     }
 
     Ok((new_txids, existing))
+}
+
+/// When each added txid was first observed in this batch, so a row written
+/// after a held gate still says when the tx arrived.
+fn first_added_at(entries: &[JournalEntry]) -> HashMap<&str, OffsetDateTime> {
+    let mut first: HashMap<&str, OffsetDateTime> = HashMap::new();
+    for entry in entries {
+        if entry.direction == DeltaDirection::Add {
+            first
+                .entry(entry.txid.as_str())
+                .or_insert(entry.observed_at);
+        }
+    }
+    first
 }

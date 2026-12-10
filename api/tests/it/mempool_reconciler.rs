@@ -490,3 +490,54 @@ async fn a_preempted_write_batch_leaves_nothing_behind_whichever_check_trips() {
         trips_at += 1;
     }
 }
+
+#[tokio::test]
+async fn a_new_tx_row_is_first_seen_when_its_first_add_was_observed() {
+    let pool = isolated_pool().await;
+    let repo = MempoolLedgerRepository::new(pool.clone());
+    let deps = base_deps(pool.clone());
+    deps.repos
+        .transaction
+        .insert(&TxFixture::new("known").sized().build())
+        .await
+        .expect("seed tx");
+    let entry = |txid: &str, direction, secs| JournalEntry {
+        txid: txid.to_string(),
+        direction,
+        observed_at: fixed_time() + time::Duration::seconds(secs),
+    };
+
+    repo.write_batch(
+        &[
+            entry("returning", DeltaDirection::Add, 1),
+            entry("returning", DeltaDirection::Remove, 2),
+            entry("returning", DeltaDirection::Add, 3),
+            entry("known", DeltaDirection::Add, 4),
+        ],
+        &|| false,
+    )
+    .await
+    .expect("write batch")
+    .expect("not preempted");
+
+    let mut conn = pool.get().await.expect("checkout connection");
+    let first_seen = |txid: &'static str| {
+        transactions::table
+            .filter(transactions::txid.eq(txid))
+            .select(transactions::first_seen_at)
+    };
+    let returning: time::OffsetDateTime = first_seen("returning")
+        .get_result(&mut conn)
+        .await
+        .expect("returning row");
+    assert_eq!(returning, fixed_time() + time::Duration::seconds(1));
+    let known: time::OffsetDateTime = first_seen("known")
+        .get_result(&mut conn)
+        .await
+        .expect("known row");
+    assert_ne!(
+        known,
+        fixed_time() + time::Duration::seconds(4),
+        "a row that already existed keeps its first_seen_at"
+    );
+}
