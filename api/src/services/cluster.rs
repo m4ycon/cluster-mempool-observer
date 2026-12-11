@@ -10,7 +10,7 @@ use observer::retrievers::{ClusterRetriever, ClusterRpcRetriever};
 use shared::events::ClusterDeltaEvent;
 use shared::metrics::{record_duration, timed_async_with};
 use shared::models::{ClusterChunk, GetMempoolClusterModel};
-use shared::snapshot::{ActiveCluster, MempoolLedger};
+use shared::snapshot::{ActiveCluster, MempoolLedger, TxTimes};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -36,6 +36,11 @@ pub(crate) const CONFIRM_MINED_ERROR_STAGES: [&str; 4] = ["lookup", "load", "tri
 
 /// Clusters a flush closed because the block that mined them did not.
 const CLUSTER_CLOSED_BY_FLUSH_TOTAL: &str = "cluster_closed_by_flush_total";
+
+/// From the observation (or block arrival) behind a cluster write to its
+/// commit, by `path`. The rows carry the observation's instant, so this is the
+/// only place the pipeline's lag still shows.
+const CLUSTER_WRITE_LAG_SECONDS: &str = "cluster_write_lag_seconds";
 
 #[derive(Clone)]
 pub struct ClusterService<CR: ClusterRetriever = ClusterRpcRetriever> {
@@ -88,13 +93,23 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     }
 
     pub async fn sync_clusters_for(&self, candidate_txids: &[String], evicted_txids: &[String]) {
-        self.sync_clusters(candidate_txids, &[], evicted_txids)
+        self.sync_clusters(candidate_txids, &[], evicted_txids, TxEventTimes::default())
             .await;
     }
 
-    pub async fn sync_clusters_after_flush(&self, added_txids: &[String], outcome: &FlushOutcome) {
-        self.sync_clusters(added_txids, &outcome.confirmed, &outcome.evicted)
-            .await;
+    pub async fn sync_clusters_after_flush(
+        &self,
+        added_txids: &[String],
+        outcome: &FlushOutcome,
+        last_observed_at: TxTimes,
+    ) {
+        self.sync_clusters(
+            added_txids,
+            &outcome.confirmed,
+            &outcome.evicted,
+            TxEventTimes::after_flush(last_observed_at),
+        )
+        .await;
     }
 
     async fn sync_clusters(
@@ -102,6 +117,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         candidate_txids: &[String],
         confirmed_txids: &[String],
         evicted_txids: &[String],
+        mut event_times: TxEventTimes,
     ) {
         let mut changes = ClusterDeltaSet::default();
 
@@ -121,7 +137,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 timed_async_with(
                     CLUSTER_SYNC_SECONDS,
                     &[("stage", "evicted")],
-                    self.handle_evicted(evicted_txids),
+                    self.handle_evicted(evicted_txids, &mut event_times),
                 )
                 .await,
             );
@@ -132,7 +148,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 timed_async_with(
                     CLUSTER_SYNC_SECONDS,
                     &[("stage", "candidates")],
-                    self.handle_candidates(candidate_txids),
+                    self.handle_candidates(candidate_txids, &mut event_times),
                 )
                 .await,
             );
@@ -158,8 +174,12 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     /// tells us where they belong now. This terminates because the cluster the
     /// node reports for a detached tx cannot detach anyone else - the tx already
     /// left its previous group.
-    async fn handle_candidates(&self, candidate_txids: &[String]) -> ClusterDeltaSet {
-        self.handle_candidates_covering(candidate_txids, HashSet::new())
+    async fn handle_candidates(
+        &self,
+        candidate_txids: &[String],
+        event_times: &mut TxEventTimes,
+    ) -> ClusterDeltaSet {
+        self.handle_candidates_covering(candidate_txids, HashSet::new(), event_times)
             .await
     }
 
@@ -170,11 +190,12 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         &self,
         candidate_txids: &[String],
         mut out_of_mempool: HashSet<String>,
+        event_times: &mut TxEventTimes,
     ) -> ClusterDeltaSet {
         let mut changes = ClusterDeltaSet::default();
         let mut pending: VecDeque<String> = candidate_txids.iter().cloned().collect();
         // goal of this map is to batch insert the txids, less expensive, it's expected to be many singletons
-        let mut fresh_singletons: HashMap<String, NewCluster> = HashMap::new();
+        let mut fresh_singletons: HashMap<String, (NewCluster, Stamp)> = HashMap::new();
 
         while let Some(txid) = pending.pop_front() {
             if out_of_mempool.contains(&txid) {
@@ -219,7 +240,8 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             };
 
             if existing_ids.is_empty() && txids.len() == 1 {
-                fresh_singletons.insert(txids[0].clone(), new_cluster(&cluster));
+                let stamp = event_times.stamp(&txids, &[]);
+                fresh_singletons.insert(txids[0].clone(), (new_cluster(&cluster, stamp), stamp));
                 continue;
             }
 
@@ -228,7 +250,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 fresh_singletons.remove(txid);
             }
 
-            let outcome = self.upsert(cluster, existing_ids).await;
+            let outcome = self.upsert(cluster, existing_ids, event_times).await;
             changes.merge(outcome.changes);
             pending.extend(
                 outcome
@@ -240,7 +262,8 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
 
         // batch-insert the singletons that never merged with anything else, to avoid opening a transaction per cluster
         if !fresh_singletons.is_empty() {
-            let batch: Vec<NewCluster> = fresh_singletons.into_values().collect();
+            let (batch, stamps): (Vec<NewCluster>, Vec<Stamp>) =
+                fresh_singletons.into_values().unzip();
             match self
                 .cluster_membership_repository
                 .insert_many_with_members(&batch)
@@ -249,6 +272,9 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 Ok(rows) => {
                     for row in &rows {
                         changes.mark_upserted(row);
+                    }
+                    for stamp in stamps {
+                        stamp.record_lag("insert");
                     }
                 }
                 Err(e) => tracing::error!("failed to insert {} new clusters: {e}", batch.len()),
@@ -330,8 +356,10 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 .iter()
                 .map(|cluster| MinedTrim::new(cluster, block))
                 .collect();
-            let updates: Vec<ClusterVersionUpdate> =
-                trims.iter().map(MinedTrim::as_update).collect();
+            let updates: Vec<ClusterVersionUpdate> = trims
+                .iter()
+                .map(|trim| trim.as_update(block.closed_at))
+                .collect();
             match confirm_partial
                 .time(self.cluster_membership_repository.trim_and_confirm_many(
                     &updates,
@@ -344,10 +372,21 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                     for trim in &trims {
                         changes.mark_removed(trim.cluster_id);
                     }
+                    let mut event_times = TxEventTimes::default();
+                    for (trim, cluster) in trims.iter().zip(&partial) {
+                        // a tick in flight when the block arrived can have
+                        // written the version they left after the arrival
+                        let left_at = cluster
+                            .version_created_at
+                            .map_or(block.closed_at, |version| version.max(block.closed_at));
+                        event_times.record_left(&trim.pending, left_at);
+                    }
                     // let sync handle possible existing clusters for the still-pending txs
                     let pending: Vec<String> =
                         trims.into_iter().flat_map(|trim| trim.pending).collect();
-                    let sync_changes = partial_resync.time(self.handle_candidates(&pending)).await;
+                    let sync_changes = partial_resync
+                        .time(self.handle_candidates(&pending, &mut event_times))
+                        .await;
                     changes.merge(sync_changes);
                 }
                 Err(e) => {
@@ -451,7 +490,11 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
 
     /// Closes the clusters that mempool eviction emptied out, and re-syncs the
     /// survivors of the ones that only shrank.
-    async fn handle_evicted(&self, evicted_txids: &[String]) -> ClusterDeltaSet {
+    async fn handle_evicted(
+        &self,
+        evicted_txids: &[String],
+        event_times: &mut TxEventTimes,
+    ) -> ClusterDeltaSet {
         let mut changes = ClusterDeltaSet::default();
         if evicted_txids.is_empty() {
             return changes;
@@ -484,7 +527,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         // A cluster's members can leave across several flushes, so this batch
         // alone cannot tell whether anyone is left; the ledger can.
         let (emptied, survivors) = self.mempool_ledger.with_live(|live| {
-            let mut emptied: Vec<i64> = Vec::new();
+            let mut emptied: Vec<&Cluster> = Vec::new();
             let mut survivors: Vec<String> = Vec::new();
             for cluster in &clusters {
                 if cluster.status != ClusterStatus::Active {
@@ -500,7 +543,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                     .collect();
 
                 if remaining.is_empty() {
-                    emptied.push(cluster.id);
+                    emptied.push(cluster);
                 } else {
                     survivors.extend(remaining);
                 }
@@ -509,18 +552,26 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         });
 
         if !emptied.is_empty() {
-            // TODO: replace this now with when each cluster's last member was
-            // seen leaving, which the flush's observed_at carries
-            let now = OffsetDateTime::now_utc();
-            let closings: Vec<ClusterClosedAt> = emptied.iter().map(|&id| (id, now)).collect();
+            let stamps: Vec<(i64, Stamp)> = emptied
+                .iter()
+                .map(|cluster| {
+                    (
+                        cluster.id,
+                        event_times.stamp(&[], std::slice::from_ref(*cluster)),
+                    )
+                })
+                .collect();
+            let closings: Vec<ClusterClosedAt> =
+                stamps.iter().map(|(id, stamp)| (*id, stamp.at)).collect();
             match self
                 .cluster_membership_repository
                 .mark_evicted(&closings)
                 .await
             {
                 Ok(_) => {
-                    for id in emptied {
+                    for (id, stamp) in stamps {
                         changes.mark_removed(id);
+                        stamp.record_lag("close");
                     }
                 }
                 Err(e) => tracing::error!("failed to close emptied clusters: {e}"),
@@ -528,7 +579,10 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         }
 
         if !survivors.is_empty() {
-            changes.merge(self.handle_candidates_covering(&survivors, evicted).await);
+            changes.merge(
+                self.handle_candidates_covering(&survivors, evicted, event_times)
+                    .await,
+            );
         }
         changes
     }
@@ -541,18 +595,23 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         &self,
         cluster: GetMempoolClusterModel,
         existing_ids: Vec<i64>,
+        event_times: &mut TxEventTimes,
     ) -> UpsertOutcome {
         let mut changes = ClusterDeltaSet::default();
         let txids: Vec<String> = cluster.txids().cloned().collect();
         let mut detached: Vec<String> = Vec::new();
         let updated = if existing_ids.is_empty() {
             // no existing cluster, insert a new one
+            let stamp = event_times.stamp(&txids, &[]);
             match self
                 .cluster_membership_repository
-                .insert_with_members(&new_cluster(&cluster))
+                .insert_with_members(&new_cluster(&cluster, stamp))
                 .await
             {
-                Ok(row) => row,
+                Ok(row) => {
+                    stamp.record_lag("insert");
+                    row
+                }
                 Err(e) => {
                     tracing::error!("failed to insert cluster: {e}");
                     return UpsertOutcome::untouched(changes);
@@ -581,10 +640,13 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 .cloned()
                 .collect();
 
-            // TODO: replace this now with when the latest member, or former
-            // member, of the merged clusters was observed
-            let now = OffsetDateTime::now_utc();
+            // one instant for the keeper's new version and every merged close,
+            // so no member is in two clusters in between
+            let stamp = event_times.stamp(&txids, &existing);
+            event_times.record_left(&detached, stamp.at);
+
             let keep_id = keep.id;
+            let keep_version = keep.version;
             let clusters_to_remove: Vec<i64> = existing
                 .iter()
                 .map(|c| c.id)
@@ -593,7 +655,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             if !clusters_to_remove.is_empty() {
                 if let Err(e) = self
                     .cluster_membership_repository
-                    .mark_merged(&clusters_to_remove, now)
+                    .mark_merged(&clusters_to_remove, stamp.at)
                     .await
                 {
                     tracing::error!("failed to close merged clusters: {e}");
@@ -609,11 +671,16 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 .replace_chunks(ClusterVersionUpdate {
                     cluster_id: keep_id,
                     chunks: &cluster.chunks,
-                    created_at: now,
+                    created_at: stamp.at,
                 })
                 .await
             {
-                Ok(row) => row,
+                Ok(row) => {
+                    if row.version != keep_version {
+                        stamp.record_lag("version");
+                    }
+                    row
+                }
                 Err(e) => {
                     tracing::error!("failed to update cluster: {e}");
                     // close_many may already have unlinked txs; re-queue them
@@ -635,10 +702,99 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     }
 }
 
-fn new_cluster(cluster: &GetMempoolClusterModel) -> NewCluster {
+fn new_cluster(cluster: &GetMempoolClusterModel, stamp: Stamp) -> NewCluster {
     NewCluster {
         chunks: cluster.chunks.clone(),
-        first_seen_at: OffsetDateTime::now_utc(),
+        first_seen_at: stamp.at,
+    }
+}
+
+/// Dates a sync pass's cluster writes by when their txs changed, not when the
+/// writes land, so our clusters at any past instant are the node's.
+#[derive(Default)]
+struct TxEventTimes {
+    /// When the flush behind the pass last saw the tx enter or leave the
+    /// mempool.
+    last_observed_at: TxTimes,
+    /// When the pass, or the block behind it, took the tx out of its cluster.
+    left_at: TxTimes,
+}
+
+impl TxEventTimes {
+    fn after_flush(last_observed_at: TxTimes) -> Self {
+        Self {
+            last_observed_at,
+            ..Self::default()
+        }
+    }
+
+    fn record_left(&mut self, txids: &[String], at: OffsetDateTime) {
+        for txid in txids {
+            self.left_at.insert(txid.clone(), at);
+        }
+    }
+
+    /// The instant a cluster of `members` takes effect, replacing `touched`:
+    ///
+    /// - the latest change among their txs;
+    /// - now, if the pass knows nothing of a member (it arrived after the batch);
+    /// - never before a touched cluster's current version, or a member would be
+    ///   in two clusters at once.
+    fn stamp(&self, members: &[String], touched: &[Cluster]) -> Stamp {
+        let held: HashSet<&str> = touched
+            .iter()
+            .flat_map(Cluster::txids)
+            .map(String::as_str)
+            .collect();
+        let unseen = members.iter().any(|txid| {
+            !self.last_observed_at.contains_key(txid)
+                && !held.contains(txid.as_str())
+                && !self.left_at.contains_key(txid)
+        });
+        let cause = if unseen {
+            None
+        } else {
+            let observed = members
+                .iter()
+                .map(String::as_str)
+                .chain(held.iter().copied())
+                .filter_map(|txid| self.last_observed_at.get(txid).copied());
+            let left = members
+                .iter()
+                .filter_map(|txid| self.left_at.get(txid).copied());
+            observed.chain(left).max()
+        };
+        let floor = touched
+            .iter()
+            .filter_map(|cluster| cluster.version_created_at)
+            .max();
+        let at = cause.unwrap_or_else(OffsetDateTime::now_utc);
+        Stamp {
+            at: floor.map_or(at, |floor| at.max(floor)),
+            cause,
+        }
+    }
+}
+
+/// The instant a cluster write takes effect, and the cause it came from.
+#[derive(Clone, Copy)]
+struct Stamp {
+    at: OffsetDateTime,
+    /// `None` when nothing in the pass explains the change, so `at` is just when
+    /// we wrote it.
+    cause: Option<OffsetDateTime>,
+}
+
+impl Stamp {
+    fn record_lag(&self, path: &'static str) {
+        if let Some(cause) = self.cause {
+            let lag = OffsetDateTime::now_utc() - cause;
+            record_duration(
+                CLUSTER_WRITE_LAG_SECONDS,
+                &[("path", path)],
+                lag.try_into().unwrap_or_default(),
+            );
+        }
     }
 }
 
@@ -718,11 +874,11 @@ impl MinedTrim {
         }
     }
 
-    fn as_update(&self) -> ClusterVersionUpdate<'_> {
+    fn as_update(&self, closed_at: OffsetDateTime) -> ClusterVersionUpdate<'_> {
         ClusterVersionUpdate {
             cluster_id: self.cluster_id,
             chunks: &self.mined,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: closed_at,
         }
     }
 }

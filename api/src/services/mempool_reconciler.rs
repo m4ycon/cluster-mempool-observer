@@ -140,6 +140,7 @@ impl<CR: ClusterRetriever> MempoolReconciler<CR> {
         // Read out before commit consumes the batch.
         let (added_count, removed_count) = batch.transition_counts();
         let added = batch.added_txids();
+        let observed = batch.last_observed_at();
         let (event_added, event_removed) = batch.residency_delta();
 
         batch.commit();
@@ -175,7 +176,7 @@ impl<CR: ClusterRetriever> MempoolReconciler<CR> {
             .await;
 
         self.cluster_service
-            .sync_clusters_after_flush(&added, &outcome)
+            .sync_clusters_after_flush(&added, &outcome, observed)
             .await;
     }
 }

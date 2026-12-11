@@ -6,4 +6,4 @@ pub mod mempool;
 pub use cluster::{ActiveCluster, ClusterSnapshot};
 pub use feerate_comparison::FeerateComparisonSnapshot;
 pub use feerate_diagram::FeerateDiagramSnapshot;
-pub use mempool::{JournalEntry, MempoolLedger, distinct_txids};
+pub use mempool::{JournalEntry, MempoolLedger, TxTimes, distinct_txids};

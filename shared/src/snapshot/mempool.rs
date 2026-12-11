@@ -46,6 +46,9 @@ impl Inner {
     }
 }
 
+/// An instant per txid.
+pub type TxTimes = HashMap<String, OffsetDateTime>;
+
 /// A prefix of the journal read by `begin_flush`.
 pub struct FlushBatch {
     inner: Arc<RwLock<Inner>>,
@@ -79,6 +82,14 @@ impl FlushBatch {
 
     pub fn added_txids(&self) -> Vec<String> {
         distinct_txids(&self.entries, DeltaDirection::Add)
+    }
+
+    /// When each txid in the batch was last observed, in either direction.
+    pub fn last_observed_at(&self) -> TxTimes {
+        self.entries
+            .iter()
+            .map(|entry| (entry.txid.clone(), entry.observed_at))
+            .collect()
     }
 
     pub fn residency_delta(&self) -> (Vec<String>, Vec<String>) {
