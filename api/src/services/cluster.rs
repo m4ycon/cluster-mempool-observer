@@ -1,7 +1,7 @@
 use crate::db::models::{Cluster, ClusterStatus, NewCluster, Transaction};
 use crate::db::{
-    ClusterMembershipRepository, ClusterRepository, ClusterVersionUpdate, FlushOutcome,
-    TransactionRepository,
+    ClusterClosedAt, ClusterMembershipRepository, ClusterRepository, ClusterVersionUpdate,
+    FlushOutcome, TransactionRepository,
 };
 use crate::services::cluster_delta::ClusterDeltaService;
 use futures::Stream;
@@ -509,9 +509,13 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         });
 
         if !emptied.is_empty() {
+            // TODO: replace this now with when each cluster's last member was
+            // seen leaving, which the flush's observed_at carries
+            let now = OffsetDateTime::now_utc();
+            let closings: Vec<ClusterClosedAt> = emptied.iter().map(|&id| (id, now)).collect();
             match self
                 .cluster_membership_repository
-                .mark_evicted(&emptied)
+                .mark_evicted(&closings)
                 .await
             {
                 Ok(_) => {
@@ -577,6 +581,9 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 .cloned()
                 .collect();
 
+            // TODO: replace this now with when the latest member, or former
+            // member, of the merged clusters was observed
+            let now = OffsetDateTime::now_utc();
             let keep_id = keep.id;
             let clusters_to_remove: Vec<i64> = existing
                 .iter()
@@ -586,7 +593,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             if !clusters_to_remove.is_empty() {
                 if let Err(e) = self
                     .cluster_membership_repository
-                    .mark_merged(&clusters_to_remove)
+                    .mark_merged(&clusters_to_remove, now)
                     .await
                 {
                     tracing::error!("failed to close merged clusters: {e}");
@@ -602,6 +609,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 .replace_chunks(ClusterVersionUpdate {
                     cluster_id: keep_id,
                     chunks: &cluster.chunks,
+                    created_at: now,
                 })
                 .await
             {
@@ -714,6 +722,7 @@ impl MinedTrim {
         ClusterVersionUpdate {
             cluster_id: self.cluster_id,
             chunks: &self.mined,
+            created_at: OffsetDateTime::now_utc(),
         }
     }
 }
@@ -877,6 +886,7 @@ mod tests {
             confirmed_at: None,
             closed_at: None,
             chunks: Vec::new(),
+            version_created_at: None,
         }
     }
 

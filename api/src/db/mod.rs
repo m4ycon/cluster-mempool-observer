@@ -7,8 +7,8 @@ pub mod schema;
 
 pub use pool::{DbPool, build_pool, run_migrations};
 pub use repositories::{
-    BlockRepository, ClusterMembershipRepository, ClusterRepository, ClusterVersionUpdate,
-    CounterSampleRepository, FlushOutcome, GaugeSampleRepository, MempoolDeltaRepository,
-    MempoolLedgerRepository, NATIVE_RESOLUTION_SECS, Repos, SystemEventRepository,
-    TRANSACTION_INSERT_CHUNK_SIZE, TransactionRepository,
+    BlockRepository, ClusterClosedAt, ClusterMembershipRepository, ClusterRepository,
+    ClusterVersionUpdate, CounterSampleRepository, FlushOutcome, GaugeSampleRepository,
+    MempoolDeltaRepository, MempoolLedgerRepository, NATIVE_RESOLUTION_SECS, Repos,
+    SystemEventRepository, TRANSACTION_INSERT_CHUNK_SIZE, TransactionRepository,
 };

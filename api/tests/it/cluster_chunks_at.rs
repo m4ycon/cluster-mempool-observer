@@ -41,7 +41,11 @@ async fn insert(repos: &Repos, chunks: Vec<ClusterChunk>) -> i64 {
 async fn replace(repos: &Repos, cluster_id: i64, chunks: &[ClusterChunk]) {
     repos
         .cluster_membership
-        .replace_chunks(ClusterVersionUpdate { cluster_id, chunks })
+        .replace_chunks(ClusterVersionUpdate {
+            cluster_id,
+            chunks,
+            created_at: OffsetDateTime::now_utc(),
+        })
         .await
         .expect("new version");
 }
@@ -116,7 +120,10 @@ async fn a_cluster_closed_by_the_instant_is_gone() {
     let exactly = insert(&repos, vec![chunk(&["b"], 200, 400)]).await;
     repos
         .cluster_membership
-        .mark_evicted(&[before, exactly])
+        .mark_evicted(&[
+            (before, OffsetDateTime::now_utc()),
+            (exactly, OffsetDateTime::now_utc()),
+        ])
         .await
         .expect("close");
     for id in [before, exactly] {
@@ -164,7 +171,7 @@ async fn a_merge_swaps_both_clusters_for_the_keepers_new_version() {
     let loser = insert(&repos, vec![chunk(&["b"], 200, 400)]).await;
     repos
         .cluster_membership
-        .mark_merged(&[loser])
+        .mark_merged(&[loser], OffsetDateTime::now_utc())
         .await
         .expect("merge");
     replace(&repos, keeper, &[chunk(&["a", "b"], 300, 800)]).await;

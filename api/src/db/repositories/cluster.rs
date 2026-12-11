@@ -162,6 +162,7 @@ pub(super) async fn load_clusters(
             out.push(Cluster::from_row(row, Vec::new()));
         }
         if let (Some(chunk), Some(last)) = (chunk, out.last_mut()) {
+            last.version_created_at = last.version_created_at.max(Some(chunk.created_at));
             last.chunks.push(chunk.into());
         }
     }

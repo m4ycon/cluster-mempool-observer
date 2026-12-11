@@ -174,9 +174,10 @@ fn cluster_membership_repository_labels_every_call_site() {
             .replace_chunks(ClusterVersionUpdate {
                 cluster_id: 1,
                 chunks: &chunks,
+                created_at: OffsetDateTime::now_utc(),
             })
             .await;
-        let _ = repo.mark_evicted(&[1]).await;
+        let _ = repo.mark_evicted(&[(1, OffsetDateTime::now_utc())]).await;
         let _ = repo
             .confirm_many(&[1], OffsetDateTime::UNIX_EPOCH, OffsetDateTime::UNIX_EPOCH)
             .await;
@@ -185,6 +186,7 @@ fn cluster_membership_repository_labels_every_call_site() {
                 &[ClusterVersionUpdate {
                     cluster_id: 1,
                     chunks: &chunks,
+                    created_at: OffsetDateTime::now_utc(),
                 }],
                 OffsetDateTime::UNIX_EPOCH,
                 OffsetDateTime::UNIX_EPOCH,

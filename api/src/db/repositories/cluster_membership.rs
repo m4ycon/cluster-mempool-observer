@@ -6,17 +6,20 @@ use crate::db::models::{
 };
 use crate::db::pool::DbPool;
 use crate::db::schema::{cluster_chunks, clusters, transactions};
-use diesel::dsl::now;
 use diesel::prelude::*;
 use diesel::sql_types::{Array, BigInt};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use shared::models::ClusterChunk;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use time::OffsetDateTime;
+
+/// `(cluster id, closed_at)`.
+pub type ClusterClosedAt = (i64, OffsetDateTime);
 
 pub struct ClusterVersionUpdate<'a> {
     pub cluster_id: i64,
     pub chunks: &'a [ClusterChunk],
+    pub created_at: OffsetDateTime,
 }
 
 const REPO_LABEL: &str = "cluster_membership";
@@ -140,7 +143,9 @@ impl ClusterMembershipRepository {
         let chunk_rows: Vec<NewClusterChunk> = ids
             .iter()
             .zip(new)
-            .flat_map(|(&id, cluster)| chunk_rows(id, 1, &cluster.chunks, true))
+            .flat_map(|(&id, cluster)| {
+                chunk_rows(id, 1, &cluster.chunks, true, cluster.first_seen_at)
+            })
             .collect();
         Self::insert_chunks(conn, &chunk_rows).await?;
 
@@ -162,19 +167,17 @@ impl ClusterMembershipRepository {
         .execute(conn)
         .await?;
 
-        let mut chunks_by_id: HashMap<i64, &[ClusterChunk]> = ids
-            .iter()
-            .zip(new)
-            .map(|(&id, cluster)| (id, cluster.chunks.as_slice()))
-            .collect();
+        let mut new_by_id: HashMap<i64, &NewCluster> = ids.iter().copied().zip(new).collect();
         Ok(rows
             .into_iter()
             .map(|row| {
-                let chunks = chunks_by_id
+                let new = new_by_id
                     .remove(&row.id)
-                    .expect("RETURNING hands back the ids allocated above")
-                    .to_vec();
-                Cluster::from_row(row, chunks)
+                    .expect("RETURNING hands back the ids allocated above");
+                Cluster {
+                    version_created_at: Some(new.first_seen_at),
+                    ..Cluster::from_row(row, new.chunks.clone())
+                }
             })
             .collect())
     }
@@ -198,7 +201,11 @@ impl ClusterMembershipRepository {
         update: &ClusterVersionUpdate<'_>,
         live: bool,
     ) -> Result<Cluster, diesel::result::Error> {
-        let &ClusterVersionUpdate { cluster_id, chunks } = update;
+        let &ClusterVersionUpdate {
+            cluster_id,
+            chunks,
+            created_at,
+        } = update;
 
         let old: ClusterRow = clusters::table
             .find(cluster_id)
@@ -206,18 +213,20 @@ impl ClusterMembershipRepository {
             .for_update()
             .first(conn)
             .await?;
-        let current: Vec<ClusterChunk> = cluster_chunks::table
+        let current_rows: Vec<ClusterChunkRow> = cluster_chunks::table
             .filter(cluster_chunks::cluster_id.eq(cluster_id))
             .filter(cluster_chunks::version.eq(old.version))
             .order(cluster_chunks::position.asc())
             .select(ClusterChunkRow::as_select())
             .load(conn)
-            .await?
-            .into_iter()
-            .map(ClusterChunk::from)
-            .collect();
+            .await?;
+        let current_created_at = current_rows.iter().map(|row| row.created_at).max();
+        let current: Vec<ClusterChunk> = current_rows.into_iter().map(ClusterChunk::from).collect();
         if old.status != ClusterStatus::Active || current == chunks {
-            return Ok(Cluster::from_row(old, current));
+            return Ok(Cluster {
+                version_created_at: current_created_at,
+                ..Cluster::from_row(old, current)
+            });
         }
 
         let version = old.version + 1;
@@ -229,7 +238,11 @@ impl ClusterMembershipRepository {
         .set(cluster_chunks::live.eq(false))
         .execute(conn)
         .await?;
-        Self::insert_chunks(conn, &chunk_rows(cluster_id, version, chunks, live)).await?;
+        Self::insert_chunks(
+            conn,
+            &chunk_rows(cluster_id, version, chunks, live, created_at),
+        )
+        .await?;
 
         let sums = totals(chunks);
         let row = diesel::update(clusters::table.find(cluster_id))
@@ -241,7 +254,10 @@ impl ClusterMembershipRepository {
             .returning(ClusterRow::as_returning())
             .get_result(conn)
             .await?;
-        let cluster = Cluster::from_row(row, chunks.to_vec());
+        let cluster = Cluster {
+            version_created_at: Some(created_at),
+            ..Cluster::from_row(row, chunks.to_vec())
+        };
 
         let members: Vec<String> = cluster.txids().cloned().collect();
 
@@ -266,20 +282,31 @@ impl ClusterMembershipRepository {
         Ok(cluster)
     }
 
-    pub async fn mark_evicted(&self, ids: &[i64]) -> RepoResult<usize> {
-        self.close_many(ids, ClusterClosing::Evicted).await
+    /// Closes each cluster at its own instant: the last of its members left
+    /// when its own removal was observed.
+    pub async fn mark_evicted(&self, closings: &[ClusterClosedAt]) -> RepoResult<usize> {
+        self.close_many(closings, ClusterClosing::Evicted).await
     }
 
-    pub async fn mark_merged(&self, ids: &[i64]) -> RepoResult<usize> {
-        self.close_many(ids, ClusterClosing::Merged).await
+    /// Closes the clusters at `at`, the instant the cluster they merged into
+    /// took its new version.
+    pub async fn mark_merged(&self, ids: &[i64], at: OffsetDateTime) -> RepoResult<usize> {
+        let closings: Vec<ClusterClosedAt> = ids.iter().map(|&id| (id, at)).collect();
+        self.close_many(&closings, ClusterClosing::Merged).await
     }
 
     /// Ends the active life of clusters that merged away or lost their members.
-    async fn close_many(&self, ids: &[i64], closing: ClusterClosing) -> RepoResult<usize> {
-        if ids.is_empty() {
+    async fn close_many(
+        &self,
+        closings: &[ClusterClosedAt],
+        closing: ClusterClosing,
+    ) -> RepoResult<usize> {
+        if closings.is_empty() {
             return Ok(0);
         }
         let status = ClusterStatus::from(closing);
+        let ids: Vec<i64> = closings.iter().map(|&(id, _)| id).collect();
+        let ids = ids.as_slice();
 
         query(&self.pool, REPO_LABEL, "close_many", async |conn| {
             conn.transaction::<_, diesel::result::Error, _>(async |conn| {
@@ -296,10 +323,18 @@ impl ClusterMembershipRepository {
                     return Ok(0);
                 }
 
-                diesel::update(clusters::table.filter(clusters::id.eq_any(&closing)))
-                    .set((clusters::status.eq(status), clusters::closed_at.eq(now)))
-                    .execute(conn)
-                    .await?;
+                let mut by_instant: BTreeMap<OffsetDateTime, Vec<i64>> = BTreeMap::new();
+                for &(id, at) in closings {
+                    if closing.binary_search(&id).is_ok() {
+                        by_instant.entry(at).or_default().push(id);
+                    }
+                }
+                for (at, ids) in by_instant {
+                    diesel::update(clusters::table.filter(clusters::id.eq_any(&ids)))
+                        .set((clusters::status.eq(status), clusters::closed_at.eq(at)))
+                        .execute(conn)
+                        .await?;
+                }
                 Self::retire_chunks(conn, &closing).await?;
                 diesel::update(transactions::table)
                     .filter(transactions::cluster_id.eq_any(&closing))
@@ -474,6 +509,7 @@ fn chunk_rows(
     version: i32,
     chunks: &[ClusterChunk],
     live: bool,
+    created_at: OffsetDateTime,
 ) -> Vec<NewClusterChunk> {
     chunks
         .iter()
@@ -486,6 +522,7 @@ fn chunk_rows(
             weight: chunk.weight as i64,
             txids: chunk.txids.clone(),
             live,
+            created_at,
         })
         .collect()
 }

@@ -276,6 +276,9 @@ pub struct Cluster {
     pub confirmed_at: Option<OffsetDateTime>,
     pub closed_at: Option<OffsetDateTime>,
     pub chunks: Vec<ClusterChunk>,
+    /// When the current version took effect; `None` for a cluster read back
+    /// without chunks.
+    pub version_created_at: Option<OffsetDateTime>,
 }
 
 impl Cluster {
@@ -290,6 +293,7 @@ impl Cluster {
             confirmed_at: row.confirmed_at,
             closed_at: row.closed_at,
             chunks,
+            version_created_at: None,
         }
     }
 
@@ -310,6 +314,7 @@ pub struct NewClusterChunk {
     pub weight: i64,
     pub txids: Vec<String>,
     pub live: bool,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Queryable, Selectable)]

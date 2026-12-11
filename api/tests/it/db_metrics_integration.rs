@@ -9,6 +9,7 @@ use testkit::fixtures::{ClusterFixture, fixed_time};
 use testkit::metrics::{assert_no_series, assert_series, local_recorder};
 use testkit::mocks::{MockClusterRetriever, MockTransactionRetriever};
 use testkit::postgres::isolated_pool;
+use time::OffsetDateTime;
 
 #[tokio::test]
 async fn successful_query_records_its_duration_and_no_error() {
@@ -45,6 +46,7 @@ async fn failing_query_is_timed_and_counted() {
     repo.replace_chunks(ClusterVersionUpdate {
         cluster_id: i64::MAX,
         chunks: &[],
+        created_at: OffsetDateTime::now_utc(),
     })
     .await
     .expect_err("replacing the chunks of a missing cluster fails");

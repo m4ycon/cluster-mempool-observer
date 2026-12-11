@@ -13,6 +13,7 @@ use testkit::deps::{cluster_service, deps, strict_cluster_service};
 use testkit::fixtures::{ClusterFixture, TX_FEE, TX_WEIGHT, fixed_time, members, seed_sized_txs};
 use testkit::mocks::{MockClusterRetriever, MockTransactionRetriever};
 use testkit::postgres::isolated_pool;
+use time::OffsetDateTime;
 
 async fn chunk_rows(pool: &DbPool) -> Vec<ClusterChunkRow> {
     let mut conn = pool.get().await.expect("conn");
@@ -367,6 +368,7 @@ async fn order_only_change_writes_a_new_version() {
         .replace_chunks(ClusterVersionUpdate {
             cluster_id: cluster.id,
             chunks: &[chunk(&["b"], 300, 400), chunk(&["a"], 500, 400)],
+            created_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("replace");
@@ -683,10 +685,12 @@ async fn trim_and_confirm_many_closes_a_version_of_only_the_given_chunks() {
                 ClusterVersionUpdate {
                     cluster_id: de,
                     chunks: &mined_de,
+                    created_at: OffsetDateTime::now_utc(),
                 },
                 ClusterVersionUpdate {
                     cluster_id: abc,
                     chunks: &mined_abc,
+                    created_at: OffsetDateTime::now_utc(),
                 },
             ],
             fixed_time(),
@@ -736,7 +740,7 @@ async fn replacing_the_chunks_of_a_closed_cluster_changes_nothing() {
     let ab = insert_cluster(&repos, &["a", "b"]).await;
     repos
         .cluster_membership
-        .mark_evicted(&[ab])
+        .mark_evicted(&[(ab, OffsetDateTime::now_utc())])
         .await
         .expect("close");
 
@@ -745,6 +749,7 @@ async fn replacing_the_chunks_of_a_closed_cluster_changes_nothing() {
         .replace_chunks(ClusterVersionUpdate {
             cluster_id: ab,
             chunks: &[chunk(&["a"], 500, 400)],
+            created_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("replace");
@@ -771,7 +776,7 @@ async fn confirming_never_relabels_an_evicted_cluster() {
     let ab = insert_cluster(&repos, &["a", "b"]).await;
     repos
         .cluster_membership
-        .mark_evicted(&[ab])
+        .mark_evicted(&[(ab, OffsetDateTime::now_utc())])
         .await
         .expect("close");
     let evicted = repos
@@ -793,6 +798,7 @@ async fn confirming_never_relabels_an_evicted_cluster() {
             &[ClusterVersionUpdate {
                 cluster_id: ab,
                 chunks: &[chunk(&["a"], 500, 400)],
+                created_at: OffsetDateTime::now_utc(),
             }],
             fixed_time(),
             fixed_time(),
@@ -856,6 +862,7 @@ async fn unchanged_replace_rewrites_no_transactions_row() {
         .replace_chunks(ClusterVersionUpdate {
             cluster_id: cluster.id,
             chunks: &cluster.chunks,
+            created_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("replace");

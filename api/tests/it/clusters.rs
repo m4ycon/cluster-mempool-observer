@@ -539,7 +539,7 @@ async fn excludes_a_closed_cluster() {
         .expect("insert");
     repos
         .cluster_membership
-        .mark_evicted(&[cluster.id])
+        .mark_evicted(&[(cluster.id, OffsetDateTime::now_utc())])
         .await
         .expect("close");
 
@@ -566,7 +566,7 @@ async fn find_by_txid_prefers_the_active_cluster_over_a_closed_one() {
         .expect("insert");
     repos
         .cluster_membership
-        .mark_evicted(&[evicted.id])
+        .mark_evicted(&[(evicted.id, OffsetDateTime::now_utc())])
         .await
         .expect("close");
     // a comes back to the mempool and gets a cluster of its own
@@ -601,7 +601,7 @@ async fn find_by_txid_prefers_the_cluster_that_closed_last() {
         .expect("insert");
     repos
         .cluster_membership
-        .mark_merged(&[loser.id])
+        .mark_merged(&[loser.id], OffsetDateTime::now_utc())
         .await
         .expect("merge");
     repos
@@ -609,6 +609,7 @@ async fn find_by_txid_prefers_the_cluster_that_closed_last() {
         .replace_chunks(ClusterVersionUpdate {
             cluster_id: keeper.id,
             chunks: &[chunk(&["a"]), chunk(&["b"])],
+            created_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("absorb");
@@ -678,6 +679,7 @@ async fn excludes_a_member_only_a_past_version_held() {
         .replace_chunks(ClusterVersionUpdate {
             cluster_id: cluster.id,
             chunks: &[chunk(&["a"])],
+            created_at: OffsetDateTime::now_utc(),
         })
         .await
         .expect("new version");
