@@ -25,6 +25,8 @@ export const ApiRoutes = {
     `/mempool/counters?${rangeParams(range)}`,
   mempoolFeerateDiagramComparison: '/mempool/feerate-diagram/comparison',
   systemEvents: (range: ChartRange) => `/system-events?${rangeParams(range)}`,
+  clustersAt: (at: string) =>
+    `/clusters?${new URLSearchParams({ at: dayjs(at).toISOString() })}`,
   transactions: (txids: string[]) =>
     `/transactions?${new URLSearchParams({ txids: txids.join(',') })}`,
 } as const;

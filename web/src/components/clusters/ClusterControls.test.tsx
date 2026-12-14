@@ -22,9 +22,11 @@ function renderControls(
       onShowCountChange={vi.fn()}
       bins={20}
       onBinsChange={vi.fn()}
-      paused={false}
-      onTogglePause={vi.fn()}
-      readyState={ReadyState.OPEN}
+      liveFeed={{
+        readyState: ReadyState.OPEN,
+        paused: false,
+        onTogglePause: vi.fn(),
+      }}
       linked={true}
       onLinkedChange={vi.fn()}
       includeSingletons={true}

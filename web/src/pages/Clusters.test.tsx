@@ -562,6 +562,79 @@ describe('Clusters page: the selected cluster travels in the URL', () => {
   });
 });
 
+describe('Clusters page: a `t` in the URL shows the snapshot at that instant', () => {
+  const AT = '2026-12-01T12:00:00Z';
+  const snapshot: ClusterRef[] = [
+    {
+      id: 77,
+      chunks: [{ txids: ['s1'], fee: 700, vsize: 140 }],
+      total_vsize: 140,
+      total_fee: 700,
+      ...seenAt(-30),
+    },
+  ];
+
+  function stubSnapshotFetch(ok = true): Mock {
+    const fetchMock = vi.fn((url: string) =>
+      Promise.resolve(
+        url.includes('/clusters?')
+          ? ({
+              ok,
+              status: ok ? 200 : 500,
+              statusText: ok ? 'OK' : 'Internal Server Error',
+              json: () => Promise.resolve(snapshot),
+            } as Response)
+          : lookupResponse({ found: [], missing: [] }),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('asks the api for that instant instead of following the live feed', async () => {
+    const fetchMock = stubSnapshotFetch();
+    await renderClusters(`${WebRoutes.clusters}?v=b&t=${AT}`);
+
+    await screen.findByText('#77');
+    expect(screen.queryByText('#1')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContainEqual(
+      expect.stringContaining(
+        `/clusters?at=${encodeURIComponent('2026-12-01T12:00:00.000Z')}`,
+      ),
+    );
+    expect(deltaHandler).toBeNull();
+    expect(screen.getByText(/SNAPSHOT AT/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Pause live stream' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('says so when the snapshot fails to load', async () => {
+    stubSnapshotFetch(false);
+    await renderClusters(`${WebRoutes.clusters}?t=${AT}`);
+
+    expect(await screen.findByText(/FAILED TO LOAD/)).toBeInTheDocument();
+  });
+
+  it('goes back to the live feed and drops `t` from the URL', async () => {
+    stubSnapshotFetch();
+    const user = userEvent.setup();
+    const { router } = await renderClusters(
+      `${WebRoutes.clusters}?v=b&t=${AT}`,
+    );
+    await screen.findByText('#77');
+
+    await user.click(screen.getByRole('button', { name: '[GO LIVE]' }));
+
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ v: 'b' }),
+    );
+    sendDelta(clusters);
+    await screen.findByText('#1');
+    expect(screen.queryByText('#77')).not.toBeInTheDocument();
+  });
+});
+
 describe('Clusters page: the SINGLETONS toggle', () => {
   const EXCLUDE = { name: 'Exclude singleton clusters' } as const;
   const INCLUDE = { name: 'Include singleton clusters' } as const;

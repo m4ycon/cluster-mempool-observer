@@ -28,6 +28,8 @@ export interface ClustersViz {
   /** Whether single-transaction clusters count towards every viz on the page. */
   includeSingletons: boolean;
   selectedId: number | null;
+  /** null for the live feed. */
+  snapshotAt: string | null;
 }
 
 export const CLUSTERS_VIZ_DEFAULTS: ClustersViz = {
@@ -42,6 +44,7 @@ export const CLUSTERS_VIZ_DEFAULTS: ClustersViz = {
   query: '',
   includeSingletons: true,
   selectedId: null,
+  snapshotAt: null,
 };
 
 /** Slider bounds, shared by the controls and by the URL validator. */
@@ -74,6 +77,7 @@ export type ClustersSearch = {
   /** query */ q?: string;
   /** includeSingletons, 1/0 */ g?: number;
   /** selectedId */ i?: number;
+  /** snapshotAt */ t?: string;
 };
 
 const VIZ_CODE: Record<VizType, string> = {
@@ -156,6 +160,19 @@ function readId(raw: unknown): number | null {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+// Date.parse reads a date-time with no zone as local time: the same link
+// would mean another instant on another machine.
+const ISO_INSTANT =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+function readInstant(raw: unknown): string | null {
+  return typeof raw === 'string' &&
+    ISO_INSTANT.test(raw) &&
+    Number.isFinite(Date.parse(raw))
+    ? raw
+    : null;
+}
+
 /** URL search -> viz config, with every missing or invalid value healed. */
 export function decodeClustersSearch(
   wire: Record<string, unknown>,
@@ -173,6 +190,7 @@ export function decodeClustersSearch(
     query: readQuery(wire.q, QUERY_MAX_LEN),
     includeSingletons: readBoolean(wire.g, d.includeSingletons),
     selectedId: readId(wire.i),
+    snapshotAt: readInstant(wire.t),
   };
 }
 
@@ -190,6 +208,7 @@ export function encodeClustersSearch(viz: ClustersViz): ClustersSearch {
     q: viz.query,
     g: viz.includeSingletons ? 1 : 0,
     ...(viz.selectedId === null ? {} : { i: viz.selectedId }),
+    ...(viz.snapshotAt === null ? {} : { t: viz.snapshotAt }),
   };
 }
 
@@ -205,6 +224,7 @@ const WIRE_KEYS = [
   'q',
   'g',
   'i',
+  't',
 ] as const;
 
 /** Which URL key each viz field travels under. */
@@ -220,6 +240,7 @@ const WIRE_KEY: Record<keyof ClustersViz, keyof ClustersSearch> = {
   query: 'q',
   includeSingletons: 'g',
   selectedId: 'i',
+  snapshotAt: 't',
 };
 
 /** Encodes `viz`, then keeps only the params the URL is meant to carry. */

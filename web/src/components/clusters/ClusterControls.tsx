@@ -27,6 +27,12 @@ const VIZ_OPTIONS: readonly {
   { type: 'table', label: 'TABLE', topic: 'clusters.table' },
 ];
 
+export interface LiveFeedControls {
+  readyState: ReadyState;
+  paused: boolean;
+  onTogglePause: () => void;
+}
+
 export interface ClusterControlsProps {
   vizType: VizType;
   onVizTypeChange: (v: VizType) => void;
@@ -38,9 +44,8 @@ export interface ClusterControlsProps {
   onShowCountChange: (n: number) => void;
   bins: number;
   onBinsChange: (n: number) => void;
-  paused: boolean;
-  onTogglePause: () => void;
-  readyState: ReadyState;
+  /** The live feed's state and pause toggle; null on a snapshot, which has neither. */
+  liveFeed: LiveFeedControls | null;
   linked: boolean;
   onLinkedChange: (linked: boolean) => void;
   includeSingletons: boolean;
@@ -58,9 +63,7 @@ export function ClusterControls({
   onShowCountChange,
   bins,
   onBinsChange,
-  paused,
-  onTogglePause,
-  readyState,
+  liveFeed,
   linked,
   onLinkedChange,
   includeSingletons,
@@ -86,29 +89,35 @@ export function ClusterControls({
       </div>
 
       <div className="flex items-center gap-3">
-        <ConnectionDot
-          readyState={readyState}
-          label="CLUSTER FEED"
-          align="right"
-        />
+        {liveFeed && (
+          <>
+            <ConnectionDot
+              readyState={liveFeed.readyState}
+              label="CLUSTER FEED"
+              align="right"
+            />
 
-        <Tooltip
-          label={paused ? 'RESUME LIVE FEED' : 'FREEZE LIVE FEED'}
-          align="right"
-        >
-          <VizButton
-            active={paused}
-            variant="alert"
-            onClick={onTogglePause}
-            ariaLabel={paused ? 'Resume live stream' : 'Pause live stream'}
-          >
-            {paused ? (
-              <Play size={ICON_SIZE} aria-hidden="true" />
-            ) : (
-              <Pause size={ICON_SIZE} aria-hidden="true" />
-            )}
-          </VizButton>
-        </Tooltip>
+            <Tooltip
+              label={liveFeed.paused ? 'RESUME LIVE FEED' : 'FREEZE LIVE FEED'}
+              align="right"
+            >
+              <VizButton
+                active={liveFeed.paused}
+                variant="alert"
+                onClick={liveFeed.onTogglePause}
+                ariaLabel={
+                  liveFeed.paused ? 'Resume live stream' : 'Pause live stream'
+                }
+              >
+                {liveFeed.paused ? (
+                  <Play size={ICON_SIZE} aria-hidden="true" />
+                ) : (
+                  <Pause size={ICON_SIZE} aria-hidden="true" />
+                )}
+              </VizButton>
+            </Tooltip>
+          </>
+        )}
 
         <Popover
           trigger={({ open, toggle }) => (

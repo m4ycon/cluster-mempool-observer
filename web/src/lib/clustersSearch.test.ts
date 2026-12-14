@@ -32,6 +32,7 @@ const custom: ClustersViz = {
   query: 'abc',
   includeSingletons: false,
   selectedId: 7,
+  snapshotAt: '2026-12-01T12:00:00Z',
 };
 
 describe('clustersSearch round trip', () => {
@@ -97,6 +98,7 @@ describe('clustersSearch round trip', () => {
       q: 'abc',
       g: 0,
       i: 7,
+      t: '2026-12-01T12:00:00Z',
     });
   });
 });
@@ -214,6 +216,30 @@ describe('clustersSearch healing', () => {
     }
   });
 
+  it('reads an ISO instant with its zone, as written', () => {
+    for (const t of [
+      '2026-12-01T12:00:00Z',
+      '2026-12-01T12:00Z',
+      '2026-12-01T12:00:00.250-03:00',
+    ]) {
+      expect(decodeClustersSearch({ t })).toMatchObject({ snapshotAt: t });
+    }
+  });
+
+  it('treats an instant with no zone, or no time, as the live feed', () => {
+    for (const t of [
+      '2026-12-01T12:00:00',
+      '2026-12-01',
+      '2026-13-45T99:99:99Z',
+      'yesterday',
+      '',
+      1764590400,
+      null,
+    ]) {
+      expect(decodeClustersSearch({ t })).toMatchObject({ snapshotAt: null });
+    }
+  });
+
   it('heals a non-string query to empty and truncates an over-long one', () => {
     expect(decodeClustersSearch({ q: null })).toMatchObject({ query: '' });
     expect(decodeClustersSearch({ q: 42 })).toMatchObject({ query: '' });
@@ -252,6 +278,18 @@ describe('validateClustersSearch', () => {
   it('drops an invalid selection instead of pinning a made-up one', () => {
     expect(validateClustersSearch({ v: 't', i: 'abc' })).toEqual({ v: 't' });
     expect(validateClustersSearch({ i: 12 })).toEqual({ i: 12 });
+  });
+
+  it('drops an invalid instant instead of pinning a made-up one', () => {
+    expect(validateClustersSearch({ v: 't', t: 'yesterday' })).toEqual({
+      v: 't',
+    });
+  });
+
+  it('drops the instant when patched back to the live feed', () => {
+    const prev = encodeClustersSearch(custom);
+    const { t, ...rest } = prev;
+    expect(patchClustersSearch(prev, { snapshotAt: null })).toEqual(rest);
   });
 
   it('is idempotent', () => {

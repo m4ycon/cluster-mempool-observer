@@ -3,12 +3,15 @@ import { useMemo, useState } from 'react';
 import { useDebouncedCallback } from 'use-debounce';
 import { BackLink } from '../components/BackLink';
 import { ClusterCanvas } from '../components/clusters/ClusterCanvas';
+import type { LiveFeedControls } from '../components/clusters/ClusterControls';
 import { ClusterControls } from '../components/clusters/ClusterControls';
 import { ClusterLegend } from '../components/clusters/ClusterLegend';
 import { ClusterStatsPanel } from '../components/clusters/ClusterStatsPanel';
 import { ClustersTable } from '../components/clusters/ClustersTable';
 import { SelectedClusterPanel } from '../components/clusters/SelectedClusterPanel';
+import type { ClusterUpdate } from '../hooks/useClusterDeltaSocket';
 import { useClusterDeltaSocket } from '../hooks/useClusterDeltaSocket';
+import { useHttpGet } from '../hooks/useHttpGet';
 import { clusterTxCount } from '../lib/clusterChunks';
 import { histogramLayout } from '../lib/clusterHistogram';
 import { packLayout, treemapLayout } from '../lib/clusterLayout';
@@ -25,7 +28,9 @@ import {
   patchClustersSearch,
 } from '../lib/clustersSearch';
 import type { SortState } from '../lib/dataTable';
-import { NumberFormat } from '../lib/format';
+import { NumberFormat, TimeFormat } from '../lib/format';
+import { ApiRoutes } from '../lib/routes';
+import type { ClusterRef } from '../types/events';
 
 const route = getRouteApi('/clusters');
 
@@ -43,10 +48,55 @@ const INSPECT_TARGET: Record<VizType, string | null> = {
   histogram: null,
 };
 
+type ClusterSource =
+  | { kind: 'live'; controls: LiveFeedControls }
+  | { kind: 'snapshot'; at: string; status: 'loading' | 'error' | 'loaded' };
+
+interface ClustersViewProps {
+  clusters: ClusterRef[];
+  lastUpdates: Map<number, ClusterUpdate>;
+  source: ClusterSource;
+}
+
 export function Clusters() {
+  const { snapshotAt } = decodeClustersSearch(route.useSearch());
+  return snapshotAt === null ? (
+    <LiveClusters />
+  ) : (
+    <SnapshotClusters at={snapshotAt} />
+  );
+}
+
+function LiveClusters() {
   const { clusters, lastUpdates, readyState, paused, togglePaused } =
     useClusterDeltaSocket();
+  return (
+    <ClustersView
+      clusters={clusters}
+      lastUpdates={lastUpdates}
+      source={{
+        kind: 'live',
+        controls: { readyState, paused, onTogglePause: togglePaused },
+      }}
+    />
+  );
+}
 
+const NO_CLUSTERS: ClusterRef[] = [];
+const NO_UPDATES = new Map<number, ClusterUpdate>();
+
+function SnapshotClusters({ at }: { at: string }) {
+  const snapshot = useHttpGet<ClusterRef[]>(ApiRoutes.clustersAt(at));
+  return (
+    <ClustersView
+      clusters={snapshot.status === 'loaded' ? snapshot.data : NO_CLUSTERS}
+      lastUpdates={NO_UPDATES}
+      source={{ kind: 'snapshot', at, status: snapshot.status }}
+    />
+  );
+}
+
+function ClustersView({ clusters, lastUpdates, source }: ClustersViewProps) {
   const search = route.useSearch();
   const navigate = route.useNavigate();
 
@@ -176,6 +226,24 @@ export function Clusters() {
           </span>
         </div>
         <div className="text-xs text-dim">
+          {source.kind === 'snapshot' && (
+            <>
+              SNAPSHOT AT{' '}
+              <span className="text-ink">{TimeFormat.at(source.at)}</span>
+              {source.status === 'loading' && ' · LOADING'}
+              {source.status === 'error' && (
+                <span className="text-alert"> · FAILED TO LOAD</span>
+              )}{' '}
+              <button
+                type="button"
+                className="text-slate hover:text-orange"
+                onClick={() => setViz({ snapshotAt: null })}
+              >
+                [GO LIVE]
+              </button>
+              {' · '}
+            </>
+          )}
           {vizType === 'histogram' || vizType === 'table' ? (
             <>
               SHOWING ALL{' '}
@@ -193,7 +261,9 @@ export function Clusters() {
               CLUSTERS
             </>
           )}
-          {paused && <span className="text-alert"> · PAUSED</span>}
+          {source.kind === 'live' && source.controls.paused && (
+            <span className="text-alert"> · PAUSED</span>
+          )}
           {inspectHint && ` · CLICK A ${inspectHint} TO INSPECT`}
         </div>
       </div>
@@ -210,9 +280,7 @@ export function Clusters() {
         onShowCountChange={(n) => slide({ showCount: n })}
         bins={bins}
         onBinsChange={(n) => slide({ bins: n })}
-        paused={paused}
-        onTogglePause={togglePaused}
-        readyState={readyState}
+        liveFeed={source.kind === 'live' ? source.controls : null}
         linked={linked}
         onLinkedChange={setLinked}
         includeSingletons={includeSingletons}
