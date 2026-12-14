@@ -3,11 +3,12 @@ use crate::db::{
     ClusterClosedAt, ClusterMembershipRepository, ClusterRepository, ClusterVersionUpdate,
     FlushOutcome, TransactionRepository,
 };
+use crate::error::ApiError;
 use crate::services::cluster_delta::ClusterDeltaService;
 use futures::Stream;
 use observer::error::ObserverError;
 use observer::retrievers::{ClusterRetriever, ClusterRpcRetriever};
-use shared::events::ClusterDeltaEvent;
+use shared::events::{ClusterDeltaEvent, ClusterRef};
 use shared::metrics::{record_duration, timed_async_with};
 use shared::models::{ClusterChunk, GetMempoolClusterModel};
 use shared::snapshot::{ActiveCluster, MempoolLedger, TxTimes};
@@ -77,6 +78,16 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
 
     pub fn get_current_snapshot(&self) -> Vec<ClusterDeltaEvent> {
         self.cluster_delta_service.get_current_snapshot()
+    }
+
+    pub async fn snapshot_at(&self, at: OffsetDateTime) -> Result<Vec<ClusterRef>, ApiError> {
+        if at > OffsetDateTime::now_utc() {
+            return Err(ApiError::BadRequest(
+                "`at` must not be in the future".to_string(),
+            ));
+        }
+        let clusters = self.cluster_repository.find_active_at(at).await?;
+        Ok(clusters.iter().map(ClusterRef::from).collect())
     }
 
     pub fn active_cluster_count(&self) -> usize {

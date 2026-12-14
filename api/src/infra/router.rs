@@ -1,3 +1,4 @@
+use crate::controllers::clusters::ClustersControllerRouter;
 use crate::controllers::counters::CountersControllerRouter;
 use crate::controllers::feerate_diagram::FeerateDiagramControllerRouter;
 use crate::controllers::gauges::GaugesControllerRouter;
@@ -21,6 +22,7 @@ pub fn build(state: AppState) -> Router {
         .add_gauge_routes()
         .add_counter_routes()
         .add_transaction_routes()
+        .add_cluster_routes()
         .add_websocket_routes()
         .route_layer(middleware::from_fn_with_state(state.clone(), require_ready));
 

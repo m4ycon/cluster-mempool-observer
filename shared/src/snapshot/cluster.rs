@@ -30,6 +30,16 @@ impl From<&ActiveCluster> for ClusterRef {
 }
 
 impl ActiveCluster {
+    pub fn at_version(id: i64, first_seen_at: OffsetDateTime, chunks: Vec<ClusterChunk>) -> Self {
+        Self {
+            id,
+            total_weight: chunks.iter().map(|chunk| chunk.weight as i64).sum(),
+            total_fee: chunks.iter().map(|chunk| chunk.fee_sats as i64).sum(),
+            chunks,
+            first_seen_at,
+        }
+    }
+
     pub fn txids(&self) -> impl Iterator<Item = &String> {
         self.chunks.iter().flat_map(|chunk| chunk.txids.iter())
     }

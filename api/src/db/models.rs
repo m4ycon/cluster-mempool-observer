@@ -258,6 +258,13 @@ pub struct ClusterRow {
     pub closed_at: Option<OffsetDateTime>,
 }
 
+#[derive(Debug, Clone, Copy, QueryableByName)]
+#[diesel(table_name = clusters)]
+pub struct ClusterSeenRow {
+    pub id: i64,
+    pub first_seen_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewCluster {
     pub chunks: Vec<ClusterChunk>,
@@ -317,7 +324,7 @@ pub struct NewClusterChunk {
     pub created_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Queryable, Selectable)]
+#[derive(Debug, Clone, Queryable, Selectable, QueryableByName)]
 #[diesel(table_name = cluster_chunks)]
 pub struct ClusterChunkRow {
     pub cluster_id: i64,
