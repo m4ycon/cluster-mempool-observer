@@ -219,6 +219,19 @@ impl MempoolLedger {
             .len()
     }
 
+    /// When each of `txids` was last observed, in either direction.
+    pub fn last_observed_at(&self, txids: &[String]) -> TxTimes {
+        let wanted: HashSet<&str> = txids.iter().map(String::as_str).collect();
+        self.inner
+            .read()
+            .expect("mempool ledger poisoned")
+            .journal
+            .iter()
+            .filter(|entry| wanted.contains(entry.txid.as_str()))
+            .map(|entry| (entry.txid.clone(), entry.observed_at))
+            .collect()
+    }
+
     pub fn is_degraded(&self) -> bool {
         self.inner.read().expect("mempool ledger poisoned").degraded
     }
@@ -301,6 +314,33 @@ mod tests {
 
     fn expect(pairs: &[(&str, DeltaDirection)]) -> Vec<(String, DeltaDirection)> {
         pairs.iter().map(|(t, d)| (t.to_string(), *d)).collect()
+    }
+
+    #[test]
+    fn last_observed_at_gives_the_latest_entry_of_each_asked_txid() {
+        let ledger = MempoolLedger::default();
+        ledger.assert_present(&txids(&["a", "b"]));
+        ledger.assert_absent(&txids(&["a"]));
+        ledger.assert_present(&txids(&["a"]));
+        let entries = ledger
+            .begin_flush()
+            .expect("entries queued")
+            .entries()
+            .to_vec();
+        let latest_a = entries.last().expect("a came back last").observed_at;
+
+        let observed = ledger.last_observed_at(&txids(&["a", "unknown"]));
+
+        assert_eq!(observed, TxTimes::from([("a".to_string(), latest_a)]));
+    }
+
+    #[test]
+    fn last_observed_at_skips_what_a_flush_took() {
+        let ledger = MempoolLedger::default();
+        ledger.assert_present(&txids(&["a"]));
+        ledger.begin_flush().expect("entries queued").commit();
+
+        assert!(ledger.last_observed_at(&txids(&["a"])).is_empty());
     }
 
     #[test]

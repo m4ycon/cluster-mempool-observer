@@ -43,6 +43,10 @@ const CLUSTER_CLOSED_BY_FLUSH_TOTAL: &str = "cluster_closed_by_flush_total";
 /// only place the pipeline's lag still shows.
 const CLUSTER_WRITE_LAG_SECONDS: &str = "cluster_write_lag_seconds";
 
+/// Cluster writes dated at their commit because nothing the pass or the
+/// journal holds explains them, by `path`.
+const CLUSTER_WRITE_FALLBACK_TOTAL: &str = "cluster_write_fallback_total";
+
 #[derive(Clone)]
 pub struct ClusterService<CR: ClusterRetriever = ClusterRpcRetriever> {
     cluster_repository: ClusterRepository,
@@ -104,8 +108,13 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     }
 
     pub async fn sync_clusters_for(&self, candidate_txids: &[String], evicted_txids: &[String]) {
-        self.sync_clusters(candidate_txids, &[], evicted_txids, TxEventTimes::default())
-            .await;
+        self.sync_clusters(
+            candidate_txids,
+            &[],
+            evicted_txids,
+            TxEventTimes::new(self.mempool_ledger.clone()),
+        )
+        .await;
     }
 
     pub async fn sync_clusters_after_flush(
@@ -118,7 +127,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             added_txids,
             &outcome.confirmed,
             &outcome.evicted,
-            TxEventTimes::after_flush(last_observed_at),
+            TxEventTimes::after_flush(last_observed_at, self.mempool_ledger.clone()),
         )
         .await;
     }
@@ -285,7 +294,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                         changes.mark_upserted(row);
                     }
                     for stamp in stamps {
-                        stamp.record_lag("insert");
+                        stamp.record_write("insert");
                     }
                 }
                 Err(e) => tracing::error!("failed to insert {} new clusters: {e}", batch.len()),
@@ -383,7 +392,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                     for trim in &trims {
                         changes.mark_removed(trim.cluster_id);
                     }
-                    let mut event_times = TxEventTimes::default();
+                    let mut event_times = TxEventTimes::new(self.mempool_ledger.clone());
                     for (trim, cluster) in trims.iter().zip(&partial) {
                         // a tick in flight when the block arrived can have
                         // written the version they left after the arrival
@@ -582,7 +591,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 Ok(_) => {
                     for (id, stamp) in stamps {
                         changes.mark_removed(id);
-                        stamp.record_lag("close");
+                        stamp.record_write("close");
                     }
                 }
                 Err(e) => tracing::error!("failed to close emptied clusters: {e}"),
@@ -620,7 +629,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 .await
             {
                 Ok(row) => {
-                    stamp.record_lag("insert");
+                    stamp.record_write("insert");
                     row
                 }
                 Err(e) => {
@@ -688,7 +697,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             {
                 Ok(row) => {
                     if row.version != keep_version {
-                        stamp.record_lag("version");
+                        stamp.record_write("version");
                     }
                     row
                 }
@@ -722,20 +731,27 @@ fn new_cluster(cluster: &GetMempoolClusterModel, stamp: Stamp) -> NewCluster {
 
 /// Dates a sync pass's cluster writes by when their txs changed, not when the
 /// writes land, so our clusters at any past instant are the node's.
-#[derive(Default)]
 struct TxEventTimes {
     /// When the flush behind the pass last saw the tx enter or leave the
     /// mempool.
     last_observed_at: TxTimes,
     /// When the pass, or the block behind it, took the tx out of its cluster.
     left_at: TxTimes,
+    /// Its journal holds the sightings the next flush will carry: the node can
+    /// already group a tx the poller saw after this pass's batch was taken.
+    ledger: MempoolLedger,
 }
 
 impl TxEventTimes {
-    fn after_flush(last_observed_at: TxTimes) -> Self {
+    fn new(ledger: MempoolLedger) -> Self {
+        Self::after_flush(TxTimes::new(), ledger)
+    }
+
+    fn after_flush(last_observed_at: TxTimes, ledger: MempoolLedger) -> Self {
         Self {
             last_observed_at,
-            ..Self::default()
+            left_at: TxTimes::new(),
+            ledger,
         }
     }
 
@@ -747,8 +763,9 @@ impl TxEventTimes {
 
     /// The instant a cluster of `members` takes effect, replacing `touched`:
     ///
-    /// - the latest change among their txs;
-    /// - now, if the pass knows nothing of a member (it arrived after the batch);
+    /// - the latest change among their txs, the journal's pending sightings
+    ///   included;
+    /// - now, if nothing knows of a member;
     /// - never before a touched cluster's current version, or a member would be
     ///   in two clusters at once.
     fn stamp(&self, members: &[String], touched: &[Cluster]) -> Stamp {
@@ -757,12 +774,24 @@ impl TxEventTimes {
             .flat_map(Cluster::txids)
             .map(String::as_str)
             .collect();
-        let unseen = members.iter().any(|txid| {
-            !self.last_observed_at.contains_key(txid)
-                && !held.contains(txid.as_str())
-                && !self.left_at.contains_key(txid)
-        });
-        let cause = if unseen {
+        let unknowns: Vec<String> = members
+            .iter()
+            .filter(|txid| {
+                !self.last_observed_at.contains_key(*txid)
+                    && !held.contains(txid.as_str())
+                    && !self.left_at.contains_key(*txid)
+            })
+            .cloned()
+            .collect();
+        let pending_to_flush = if unknowns.is_empty() {
+            TxTimes::new()
+        } else {
+            self.ledger.last_observed_at(&unknowns)
+        };
+        let cause = if unknowns
+            .iter()
+            .any(|txid| !pending_to_flush.contains_key(txid))
+        {
             None
         } else {
             let observed = members
@@ -773,7 +802,10 @@ impl TxEventTimes {
             let left = members
                 .iter()
                 .filter_map(|txid| self.left_at.get(txid).copied());
-            observed.chain(left).max()
+            observed
+                .chain(left)
+                .chain(pending_to_flush.into_values())
+                .max()
         };
         let floor = touched
             .iter()
@@ -791,20 +823,23 @@ impl TxEventTimes {
 #[derive(Clone, Copy)]
 struct Stamp {
     at: OffsetDateTime,
-    /// `None` when nothing in the pass explains the change, so `at` is just when
-    /// we wrote it.
+    /// `None` when neither the pass nor the journal explains the change, so
+    /// `at` is just when we wrote it.
     cause: Option<OffsetDateTime>,
 }
 
 impl Stamp {
-    fn record_lag(&self, path: &'static str) {
-        if let Some(cause) = self.cause {
-            let lag = OffsetDateTime::now_utc() - cause;
-            record_duration(
-                CLUSTER_WRITE_LAG_SECONDS,
-                &[("path", path)],
-                lag.try_into().unwrap_or_default(),
-            );
+    fn record_write(&self, path: &'static str) {
+        match self.cause {
+            Some(cause) => {
+                let lag = OffsetDateTime::now_utc() - cause;
+                record_duration(
+                    CLUSTER_WRITE_LAG_SECONDS,
+                    &[("path", path)],
+                    lag.try_into().unwrap_or_default(),
+                );
+            }
+            None => metrics::counter!(CLUSTER_WRITE_FALLBACK_TOTAL, "path" => path).increment(1),
         }
     }
 }

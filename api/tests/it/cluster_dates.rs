@@ -393,6 +393,46 @@ async fn the_rebuild_matches_the_node_at_every_instant_of_a_dated_history() {
     }
 }
 
+/// The node can group a tx the poller saw after the batch was taken: the
+/// cluster still dates from that sighting, which the next flush carries.
+#[tokio::test]
+async fn a_member_the_next_flush_carries_dates_the_cluster_at_its_sighting() {
+    let pool = isolated_pool().await;
+    let retriever = MockClusterRetriever::strict(node(&[&["a", "x"]]));
+    let deps = setup(pool, &retriever);
+    deps.mempool_ledger.assert_present(&ids(&["a"]));
+    let batch = deps.mempool_ledger.begin_flush().expect("journalled");
+    let outcome = deps
+        .repos
+        .mempool_ledger
+        .write_batch(batch.entries(), &|| false)
+        .await
+        .expect("write batch")
+        .expect("not preempted");
+    let observed = batch.last_observed_at();
+    batch.commit();
+
+    deps.mempool_ledger.assert_present(&ids(&["x"]));
+    let x_seen = micros(deps.mempool_ledger.last_observed_at(&ids(&["x"]))["x"]);
+    deps.cluster_service()
+        .sync_clusters_after_flush(&ids(&["a"]), &outcome, observed)
+        .await;
+    deps.mempool_reconciler().tick().await;
+
+    let cluster = cluster_of(&deps, "x").await;
+    assert_eq!(
+        (cluster.version, cluster.first_seen_at),
+        (1, x_seen),
+        "dated when x was seen, and the next flush left it alone"
+    );
+}
+
+/// Postgres keeps microseconds.
+fn micros(at: OffsetDateTime) -> OffsetDateTime {
+    at.replace_nanosecond(at.nanosecond() / 1_000 * 1_000)
+        .expect("in range")
+}
+
 async fn first_seen_at(pool: &api::db::DbPool, txid: &str) -> OffsetDateTime {
     let mut conn = pool.get().await.expect("conn");
     transactions::table
@@ -432,20 +472,13 @@ async fn txs_polled_while_a_block_is_applied_keep_their_sighting_through_the_lat
     // the polling keeps running while the block holds the gate
     deps.mempool_ledger.assert_present(&ids(&["b", "c"]));
     retriever.set_clusters(node(&[&["a", "b"], &["c"]]));
-    // Postgres keeps microseconds
     let observed: TxTimes = deps
         .mempool_ledger
         .begin_flush()
         .expect("journalled")
         .last_observed_at()
         .into_iter()
-        .map(|(txid, at)| {
-            (
-                txid,
-                at.replace_nanosecond(at.nanosecond() / 1_000 * 1_000)
-                    .unwrap(),
-            )
-        })
+        .map(|(txid, at)| (txid, micros(at)))
         .collect();
     reconciler.tick().await;
     assert_eq!(
@@ -501,13 +534,19 @@ async fn a_sample_between_a_sighting_and_its_late_write_finds_nothing_missing() 
 }
 
 /// The rows no longer show how late a write landed, so the lag goes to a
-/// histogram instead, only for writes with an observation behind them.
+/// histogram instead, and a write nothing explains is counted on its own.
 #[test]
-fn a_write_with_a_sighting_behind_it_records_its_lag() {
+fn a_write_records_its_lag_or_that_nothing_explained_it() {
     let rendered = capture(async {
         let pool = isolated_pool().await;
-        let retriever = MockClusterRetriever::strict(node(&[&["a"], &["x", "unseen"]]));
+        let retriever = MockClusterRetriever::strict(node(&[&["a"], &["x", "flushed"]]));
         let deps = setup(pool, &retriever);
+        // live, already flushed, and in no cluster: nothing dates it
+        deps.mempool_ledger.assert_present(&ids(&["flushed"]));
+        deps.mempool_ledger
+            .begin_flush()
+            .expect("journalled")
+            .commit();
         flush(&deps, &["a", "x"], &[], &[("a", t(1)), ("x", t(1))]).await;
         retriever.set_clusters(node(&[&["a", "b"]]));
         flush(&deps, &["b"], &[], &[("b", t(2))]).await;
@@ -520,5 +559,9 @@ fn a_write_with_a_sighting_behind_it_records_its_lag() {
     assert_series(
         &rendered,
         r#"cluster_write_lag_seconds_count{path="version"} 1"#,
+    );
+    assert_series(
+        &rendered,
+        r#"cluster_write_fallback_total{path="insert"} 1"#,
     );
 }
