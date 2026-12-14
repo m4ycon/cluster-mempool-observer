@@ -84,12 +84,13 @@ export function Clusters() {
     page,
     query,
     includeSingletons,
+    selectedId,
   } = {
     ...decodeClustersSearch(search),
     ...draft,
   };
 
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const handleSelect = (id: number) => setViz({ selectedId: id });
 
   const [linked, setLinked] = useState(sizeMetric === colorMetric);
 
@@ -151,12 +152,11 @@ export function Clusters() {
     [feed, sizeMetric, vizType],
   );
 
-  // The table can page past the top-N `visible` set, so it resolves the
-  // selection against the full feed instead; no auto-selecting a first row.
+  // Resolved against the whole feed, so a cluster the URL names outside the
+  // top-N still fills the panel.
   const selected =
-    vizType === 'table'
-      ? feed.find((c) => c.id === selectedId)
-      : (visible.find((c) => c.id === selectedId) ?? visible[0]);
+    feed.find((c) => c.id === selectedId) ??
+    (vizType === 'table' ? undefined : visible[0]);
 
   const totalClusters = feed.length;
 
@@ -233,7 +233,7 @@ export function Clusters() {
               query={query}
               onQueryChange={handleQueryChange}
               selectedId={selectedId}
-              onSelect={setSelectedId}
+              onSelect={handleSelect}
             />
           ) : (
             <>
@@ -248,7 +248,7 @@ export function Clusters() {
                   colorScale={colorScale}
                   lastUpdates={lastUpdates}
                   selectedId={selected?.id ?? null}
-                  onSelect={setSelectedId}
+                  onSelect={handleSelect}
                 />
               </div>
               {vizType !== 'histogram' && (

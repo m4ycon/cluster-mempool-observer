@@ -31,6 +31,7 @@ const custom: ClustersViz = {
   page: 3,
   query: 'abc',
   includeSingletons: false,
+  selectedId: 7,
 };
 
 describe('clustersSearch round trip', () => {
@@ -95,6 +96,7 @@ describe('clustersSearch round trip', () => {
       p: 3,
       q: 'abc',
       g: 0,
+      i: 7,
     });
   });
 });
@@ -196,6 +198,22 @@ describe('clustersSearch healing', () => {
     });
   });
 
+  it('reads a positive integer id and treats anything else as no selection', () => {
+    expect(decodeClustersSearch({ i: 4 })).toMatchObject({ selectedId: 4 });
+    expect(decodeClustersSearch({ i: '4' })).toMatchObject({ selectedId: 4 });
+    for (const i of [
+      0,
+      -3,
+      4.5,
+      'abc',
+      '',
+      null,
+      Number.MAX_SAFE_INTEGER + 2,
+    ]) {
+      expect(decodeClustersSearch({ i })).toMatchObject({ selectedId: null });
+    }
+  });
+
   it('heals a non-string query to empty and truncates an over-long one', () => {
     expect(decodeClustersSearch({ q: null })).toMatchObject({ query: '' });
     expect(decodeClustersSearch({ q: 42 })).toMatchObject({ query: '' });
@@ -229,6 +247,11 @@ describe('validateClustersSearch', () => {
       v: 'h',
       b: BINS_RANGE.max,
     });
+  });
+
+  it('drops an invalid selection instead of pinning a made-up one', () => {
+    expect(validateClustersSearch({ v: 't', i: 'abc' })).toEqual({ v: 't' });
+    expect(validateClustersSearch({ i: 12 })).toEqual({ i: 12 });
   });
 
   it('is idempotent', () => {
@@ -304,6 +327,14 @@ describe('patchClustersSearch', () => {
     expect(patchClustersSearch(prev, { sortKey: 'id', page: 7 })).toMatchObject(
       { p: 7 },
     );
+  });
+
+  it('writes a selection without moving the page', () => {
+    const prev = encodeClustersSearch(custom); // page: 3, selectedId: 7
+    expect(patchClustersSearch(prev, { selectedId: 9 })).toEqual({
+      ...prev,
+      i: 9,
+    });
   });
 
   it('leaves the page alone for a change unrelated to sort or query', () => {

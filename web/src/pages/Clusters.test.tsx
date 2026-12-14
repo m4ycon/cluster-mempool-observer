@@ -513,6 +513,55 @@ describe('Clusters page: table viz', () => {
   });
 });
 
+describe('Clusters page: the selected cluster travels in the URL', () => {
+  const expectPanelShows = (txid: string) =>
+    waitFor(() =>
+      expect(screen.getByTestId('txid-row')).toHaveTextContent(txid),
+    );
+
+  it('writes the clicked cluster without stacking a history entry', async () => {
+    const { user, router } = await renderClustersTable();
+    const before = router.history.length;
+
+    await user.click(screen.getByText('#4'));
+
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ i: 4 }),
+    );
+    expect(router.history.length).toBe(before);
+  });
+
+  it('opens on the cluster the URL names', async () => {
+    await renderClusters(`${WebRoutes.clusters}?v=b&i=2`);
+    await expectPanelShows('a2');
+  });
+
+  it('shows a named cluster even when it is outside the top-N', async () => {
+    // Ten clusters out-rank #1 on fee rate, so SHOW 10 leaves it out.
+    const ranked = Array.from({ length: 10 }, (_, k) => ({
+      ...clusters[4],
+      id: 100 + k,
+      chunks: [{ txids: [`b${k}`], fee: 96000, vsize: 1200 }],
+    }));
+    await renderClusters(`${WebRoutes.clusters}?n=10&i=1`);
+    sendDelta(ranked);
+
+    await expectPanelShows('a1');
+  });
+
+  it('ignores an id the feed does not have', async () => {
+    await renderClusters(`${WebRoutes.clusters}?i=999`);
+    // As with no selection: circles fall back to the top cluster.
+    await expectPanelShows('a5');
+  });
+
+  it('opens the table on an empty panel for an id the feed does not have', async () => {
+    await renderClusters(`${WebRoutes.clusters}?v=b&i=999`);
+    await screen.findByText('#1');
+    expect(screen.getByText('select a row to inspect')).toBeInTheDocument();
+  });
+});
+
 describe('Clusters page: the SINGLETONS toggle', () => {
   const EXCLUDE = { name: 'Exclude singleton clusters' } as const;
   const INCLUDE = { name: 'Include singleton clusters' } as const;

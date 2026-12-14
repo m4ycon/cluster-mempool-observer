@@ -27,6 +27,7 @@ export interface ClustersViz {
   query: string;
   /** Whether single-transaction clusters count towards every viz on the page. */
   includeSingletons: boolean;
+  selectedId: number | null;
 }
 
 export const CLUSTERS_VIZ_DEFAULTS: ClustersViz = {
@@ -40,6 +41,7 @@ export const CLUSTERS_VIZ_DEFAULTS: ClustersViz = {
   page: 1,
   query: '',
   includeSingletons: true,
+  selectedId: null,
 };
 
 /** Slider bounds, shared by the controls and by the URL validator. */
@@ -71,6 +73,7 @@ export type ClustersSearch = {
   /** page */ p?: number;
   /** query */ q?: string;
   /** includeSingletons, 1/0 */ g?: number;
+  /** selectedId */ i?: number;
 };
 
 const VIZ_CODE: Record<VizType, string> = {
@@ -147,6 +150,12 @@ function readQuery(raw: unknown, maxLen: number): string {
   return raw.slice(0, maxLen);
 }
 
+/** Reads a cluster id; anything but a positive integer means no id. */
+function readId(raw: unknown): number | null {
+  const n = typeof raw === 'string' && raw !== '' ? Number(raw) : raw;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
 /** URL search -> viz config, with every missing or invalid value healed. */
 export function decodeClustersSearch(
   wire: Record<string, unknown>,
@@ -163,6 +172,7 @@ export function decodeClustersSearch(
     page: readNumber(wire.p, PAGE_RANGE, d.page),
     query: readQuery(wire.q, QUERY_MAX_LEN),
     includeSingletons: readBoolean(wire.g, d.includeSingletons),
+    selectedId: readId(wire.i),
   };
 }
 
@@ -179,10 +189,23 @@ export function encodeClustersSearch(viz: ClustersViz): ClustersSearch {
     p: viz.page,
     q: viz.query,
     g: viz.includeSingletons ? 1 : 0,
+    ...(viz.selectedId === null ? {} : { i: viz.selectedId }),
   };
 }
 
-const WIRE_KEYS = ['v', 's', 'c', 'n', 'b', 'k', 'd', 'p', 'q', 'g'] as const;
+const WIRE_KEYS = [
+  'v',
+  's',
+  'c',
+  'n',
+  'b',
+  'k',
+  'd',
+  'p',
+  'q',
+  'g',
+  'i',
+] as const;
 
 /** Which URL key each viz field travels under. */
 const WIRE_KEY: Record<keyof ClustersViz, keyof ClustersSearch> = {
@@ -196,6 +219,7 @@ const WIRE_KEY: Record<keyof ClustersViz, keyof ClustersSearch> = {
   page: 'p',
   query: 'q',
   includeSingletons: 'g',
+  selectedId: 'i',
 };
 
 /** Encodes `viz`, then keeps only the params the URL is meant to carry. */
