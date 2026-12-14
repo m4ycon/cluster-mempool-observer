@@ -635,6 +635,48 @@ describe('Clusters page: a `t` in the URL shows the snapshot at that instant', (
   });
 });
 
+describe('Clusters page: pausing the live feed pins its instant as `t`', () => {
+  const PAUSED_AT = '2026-12-14T22:31:07.640Z';
+
+  async function pauseAt(iso: string) {
+    const fetchMock = stubTxLookupFetch();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(iso));
+    const user = userEvent.setup();
+    const utils = await openClustersTable();
+    await user.click(screen.getByRole('button', { name: 'Pause live stream' }));
+    return { ...utils, user, fetchMock };
+  }
+
+  it('writes the pause instant and stays on the frozen feed', async () => {
+    const { router, fetchMock } = await pauseAt(PAUSED_AT);
+
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ v: 'b', t: PAUSED_AT }),
+    );
+    expect(screen.getByText(/PAUSED/)).toBeInTheDocument();
+    expect(screen.queryByText(/SNAPSHOT AT/)).not.toBeInTheDocument();
+    sendDelta([{ ...clusters[0], id: 9 }]);
+    expect(screen.queryByText('#9')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('drops `t` on resume', async () => {
+    const { router, user } = await pauseAt(PAUSED_AT);
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ t: PAUSED_AT }),
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: 'Resume live stream' }),
+    );
+
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ v: 'b' }),
+    );
+  });
+});
+
 describe('Clusters page: the SINGLETONS toggle', () => {
   const EXCLUDE = { name: 'Exclude singleton clusters' } as const;
   const INCLUDE = { name: 'Include singleton clusters' } as const;

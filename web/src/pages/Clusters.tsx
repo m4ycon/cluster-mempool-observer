@@ -50,7 +50,17 @@ const INSPECT_TARGET: Record<VizType, string | null> = {
 
 type ClusterSource =
   | { kind: 'live'; controls: LiveFeedControls }
-  | { kind: 'snapshot'; at: string; status: 'loading' | 'error' | 'loaded' };
+  | {
+      kind: 'snapshot';
+      at: string;
+      status: 'loading' | 'error' | 'loaded';
+      onGoLive: () => void;
+    };
+
+interface SnapshotClustersProps {
+  at: string;
+  onGoLive: () => void;
+}
 
 interface ClustersViewProps {
   clusters: ClusterRef[];
@@ -58,25 +68,50 @@ interface ClustersViewProps {
   source: ClusterSource;
 }
 
+function useSetViz() {
+  const navigate = route.useNavigate();
+  return (patch: Partial<ClustersViz>) =>
+    navigate({
+      search: (prev) => patchClustersSearch(prev, patch),
+      replace: true,
+      resetScroll: false,
+    });
+}
+
 export function Clusters() {
   const { snapshotAt } = decodeClustersSearch(route.useSearch());
-  return snapshotAt === null ? (
-    <LiveClusters />
-  ) : (
-    <SnapshotClusters at={snapshotAt} />
+  const setViz = useSetViz();
+  const [live, setLive] = useState(snapshotAt === null);
+
+  if (live || snapshotAt === null) return <LiveClusters />;
+  return (
+    <SnapshotClusters
+      at={snapshotAt}
+      onGoLive={() => {
+        setLive(true);
+        setViz({ snapshotAt: null });
+      }}
+    />
   );
 }
 
 function LiveClusters() {
   const { clusters, lastUpdates, readyState, paused, togglePaused } =
     useClusterDeltaSocket();
+  const setViz = useSetViz();
+
+  const onTogglePause = () => {
+    togglePaused();
+    setViz({ snapshotAt: paused ? null : new Date().toISOString() });
+  };
+
   return (
     <ClustersView
       clusters={clusters}
       lastUpdates={lastUpdates}
       source={{
         kind: 'live',
-        controls: { readyState, paused, onTogglePause: togglePaused },
+        controls: { readyState, paused, onTogglePause },
       }}
     />
   );
@@ -85,27 +120,20 @@ function LiveClusters() {
 const NO_CLUSTERS: ClusterRef[] = [];
 const NO_UPDATES = new Map<number, ClusterUpdate>();
 
-function SnapshotClusters({ at }: { at: string }) {
+function SnapshotClusters({ at, onGoLive }: SnapshotClustersProps) {
   const snapshot = useHttpGet<ClusterRef[]>(ApiRoutes.clustersAt(at));
   return (
     <ClustersView
       clusters={snapshot.status === 'loaded' ? snapshot.data : NO_CLUSTERS}
       lastUpdates={NO_UPDATES}
-      source={{ kind: 'snapshot', at, status: snapshot.status }}
+      source={{ kind: 'snapshot', at, status: snapshot.status, onGoLive }}
     />
   );
 }
 
 function ClustersView({ clusters, lastUpdates, source }: ClustersViewProps) {
   const search = route.useSearch();
-  const navigate = route.useNavigate();
-
-  const setViz = (patch: Partial<ClustersViz>) =>
-    navigate({
-      search: (prev) => patchClustersSearch(prev, patch),
-      replace: true,
-      resetScroll: false,
-    });
+  const setViz = useSetViz();
 
   const [draft, setDraft] = useState<Partial<ClustersViz>>({});
 
@@ -237,7 +265,7 @@ function ClustersView({ clusters, lastUpdates, source }: ClustersViewProps) {
               <button
                 type="button"
                 className="text-slate hover:text-orange"
-                onClick={() => setViz({ snapshotAt: null })}
+                onClick={source.onGoLive}
               >
                 [GO LIVE]
               </button>
