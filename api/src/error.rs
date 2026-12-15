@@ -7,6 +7,7 @@ use std::fmt::Display;
 #[derive(Debug)]
 pub enum ApiError {
     BadRequest(String),
+    NotFound(String),
     Internal(String),
 }
 
@@ -14,6 +15,7 @@ impl Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApiError::BadRequest(msg) => write!(f, "Bad request: {}", msg),
+            ApiError::NotFound(msg) => write!(f, "Not found: {}", msg),
             ApiError::Internal(msg) => write!(f, "Internal error: {}", msg),
         }
     }
@@ -31,6 +33,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+            ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
             ApiError::Internal(msg) => {
                 // Never return `msg` to the client: it can carry database error text.
                 tracing::error!("internal error: {msg}");

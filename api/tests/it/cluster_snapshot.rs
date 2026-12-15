@@ -117,6 +117,44 @@ async fn only_clusters_seen_by_the_instant_and_not_yet_closed_are_in_it() {
     );
 }
 
+#[tokio::test]
+async fn find_active_by_id_at_agrees_with_find_active_at() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool);
+    let open = insert(&repos, secs(-60), vec![chunk(&["a"], 100, 400)]).await;
+    let closed_before = insert(&repos, secs(-60), vec![chunk(&["c"], 100, 400)]).await;
+    let closed_exactly = insert(&repos, secs(-60), vec![chunk(&["d"], 100, 400)]).await;
+    let closed_after = insert(&repos, secs(-60), vec![chunk(&["h"], 100, 400)]).await;
+    let seen_exactly = insert(&repos, secs(0), vec![chunk(&["e"], 100, 400)]).await;
+    let seen_after = insert(&repos, secs(1), vec![chunk(&["f"], 100, 400)]).await;
+    evict(&repos, closed_before, secs(-1)).await;
+    evict(&repos, closed_exactly, secs(0)).await;
+    evict(&repos, closed_after, secs(1)).await;
+    replace(&repos, open, &[chunk(&["a", "g"], 200, 800)], secs(10)).await;
+
+    let list = active_at(&repos, secs(0)).await;
+    for id in [
+        open,
+        closed_before,
+        closed_exactly,
+        closed_after,
+        seen_exactly,
+        seen_after,
+        i64::MAX,
+    ] {
+        let one = repos
+            .cluster
+            .find_active_by_id_at(id, secs(0))
+            .await
+            .expect("query");
+        assert_eq!(
+            one.as_ref(),
+            list.iter().find(|cluster| cluster.id == id),
+            "cluster {id}"
+        );
+    }
+}
+
 async fn get(app: &axum::Router, path: &str) -> (StatusCode, Value) {
     let request = Request::builder().uri(path).body(Body::empty()).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
@@ -163,6 +201,41 @@ async fn the_route_answers_with_cluster_refs() {
 }
 
 #[tokio::test]
+async fn the_cluster_route_answers_with_its_txids_at_the_version_then_current() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let id = insert(&repos, secs(-60), vec![chunk(&["a"], 300, 400)]).await;
+    replace(&repos, id, &[chunk(&["a", "b"], 400, 800)], secs(10)).await;
+    let app = router::build(deps(pool).app_state());
+
+    let (status, body) = get(&app, &format!("/clusters/{id}?at={}", rfc3339(secs(0)))).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "id": id,
+            "chunks": [{ "txids": ["a"], "fee": 300, "vsize": 100 }],
+            "total_vsize": 100,
+            "total_fee": 300,
+            "first_seen_at": rfc3339(secs(-60)),
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_cluster_route_is_not_found_when_the_cluster_was_not_active() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let id = insert(&repos, secs(1), vec![chunk(&["a"], 300, 400)]).await;
+    let app = router::build(deps(pool).app_state());
+
+    let (status, _) = get(&app, &format!("/clusters/{id}?at={}", rfc3339(secs(0)))).await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn the_route_rejects_a_missing_or_future_instant() {
     let pool = isolated_pool().await;
     let app = router::build(deps(pool).app_state());
@@ -172,6 +245,8 @@ async fn the_route_rejects_a_missing_or_future_instant() {
         "/clusters".to_string(),
         "/clusters?at=yesterday".to_string(),
         format!("/clusters?at={}", rfc3339(future)),
+        "/clusters/1".to_string(),
+        format!("/clusters/1?at={}", rfc3339(future)),
     ] {
         let (status, _) = get(&app, &path).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");

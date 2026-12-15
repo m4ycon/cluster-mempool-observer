@@ -146,25 +146,61 @@ impl ClusterRepository {
             .bind::<Timestamptz, _>(at)
             .load(conn)
             .await?;
-            let ids: Vec<i64> = seen.iter().map(|row| row.id).collect();
-            let chunks: Vec<ClusterChunkRow> = diesel::sql_query(
-                "SELECT ch.* \
-                   FROM unnest($2) AS a(id) \
-                  CROSS JOIN LATERAL ( \
-                        SELECT max(v.version) AS version FROM cluster_chunks v \
-                         WHERE v.cluster_id = a.id AND v.created_at <= $1) ver \
-                   JOIN cluster_chunks ch \
-                     ON ch.cluster_id = a.id AND ch.version = ver.version \
-                  ORDER BY ch.cluster_id, ch.position",
-            )
-            .bind::<Timestamptz, _>(at)
-            .bind::<Array<BigInt>, _>(&ids)
-            .load(conn)
-            .await?;
-            Ok(assemble_at_version(seen, chunks))
+            load_chunks_at(conn, at, seen).await
         })
         .await
     }
+
+    /// Cluster `id` as `find_active_at` would return it, or `None` when it was
+    /// not active at `at`.
+    pub async fn find_active_by_id_at(
+        &self,
+        id: i64,
+        at: OffsetDateTime,
+    ) -> RepoResult<Option<ActiveCluster>> {
+        query(
+            &self.pool,
+            REPO_LABEL,
+            "find_active_by_id_at",
+            async |conn| {
+                let seen: Vec<ClusterSeenRow> = diesel::sql_query(
+                    "SELECT id, first_seen_at FROM clusters \
+                    WHERE id = $2 AND first_seen_at <= $1 \
+                      AND (closed_at IS NULL OR closed_at > $1)",
+                )
+                .bind::<Timestamptz, _>(at)
+                .bind::<BigInt, _>(id)
+                .load(conn)
+                .await?;
+                Ok(load_chunks_at(conn, at, seen).await?.pop())
+            },
+        )
+        .await
+    }
+}
+
+/// Each cluster in `seen` at the newest version written by `at`.
+async fn load_chunks_at(
+    conn: &mut AsyncPgConnection,
+    at: OffsetDateTime,
+    seen: Vec<ClusterSeenRow>,
+) -> QueryResult<Vec<ActiveCluster>> {
+    let ids: Vec<i64> = seen.iter().map(|row| row.id).collect();
+    let chunks: Vec<ClusterChunkRow> = diesel::sql_query(
+        "SELECT ch.* \
+           FROM unnest($2) AS a(id) \
+          CROSS JOIN LATERAL ( \
+                SELECT max(v.version) AS version FROM cluster_chunks v \
+                 WHERE v.cluster_id = a.id AND v.created_at <= $1) ver \
+           JOIN cluster_chunks ch \
+             ON ch.cluster_id = a.id AND ch.version = ver.version \
+          ORDER BY ch.cluster_id, ch.position",
+    )
+    .bind::<Timestamptz, _>(at)
+    .bind::<Array<BigInt>, _>(&ids)
+    .load(conn)
+    .await?;
+    Ok(assemble_at_version(seen, chunks))
 }
 
 /// Pairs each cluster with its chunks (ordered by cluster, then position).

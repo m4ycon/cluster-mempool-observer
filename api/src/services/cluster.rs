@@ -85,13 +85,19 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     }
 
     pub async fn snapshot_at(&self, at: OffsetDateTime) -> Result<Vec<ClusterRef>, ApiError> {
-        if at > OffsetDateTime::now_utc() {
-            return Err(ApiError::BadRequest(
-                "`at` must not be in the future".to_string(),
-            ));
-        }
+        reject_future(at)?;
         let clusters = self.cluster_repository.find_active_at(at).await?;
         Ok(clusters.iter().map(ClusterRef::from).collect())
+    }
+
+    pub async fn cluster_at(&self, id: i64, at: OffsetDateTime) -> Result<ClusterRef, ApiError> {
+        reject_future(at)?;
+        match self.cluster_repository.find_active_by_id_at(id, at).await? {
+            Some(cluster) => Ok(ClusterRef::from(&cluster)),
+            None => Err(ApiError::NotFound(format!(
+                "cluster {id} was not active at {at}"
+            ))),
+        }
     }
 
     pub fn active_cluster_count(&self) -> usize {
@@ -720,6 +726,15 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             .publish(changes.upserted.into_values(), changes.removed)
             .await;
     }
+}
+
+fn reject_future(at: OffsetDateTime) -> Result<(), ApiError> {
+    if at > OffsetDateTime::now_utc() {
+        return Err(ApiError::BadRequest(
+            "`at` must not be in the future".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn new_cluster(cluster: &GetMempoolClusterModel, stamp: Stamp) -> NewCluster {
