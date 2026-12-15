@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "smoke": "node smoke/smoke.ts",
     "check": "biome check",
     "check:write": "biome check --write"
   },
@@ -42,6 +43,7 @@
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
     "jsdom": "^26.1.0",
+    "playwright-core": "^1.65.2",
     "tailwindcss": "^4.1.13",
     "typescript": "^7.0.2",
     "vite": "^7.1.0",
