@@ -1,9 +1,18 @@
-name: CI
+name: Backend
 
 on:
   push:
     branches: [main]
+    paths: &paths
+      - '**'
+      - '!.github/workflows/frontend.yml'
+      - '!README.md'
+      - '!docker/**'
+      - '!web/**'
+      # ts-bindings fails when these drift from the Rust types.
+      - web/src/types/generated/**
   pull_request:
+    paths: *paths
 
 permissions:
   contents: read
@@ -63,31 +72,6 @@ jobs:
         run: cargo build --workspace --all-features --tests
       - name: Run tests
         run: cargo nextest run --workspace --all-features
-
-  frontend:
-    name: frontend
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24.15.0
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Lint + format check
-        run: pnpm biome ci
-      - name: Build
-        run: pnpm build
-      - name: Test
-        run: pnpm test
 
   ts-bindings:
     name: ts-bindings
