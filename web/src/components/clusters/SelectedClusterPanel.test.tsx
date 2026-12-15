@@ -20,7 +20,7 @@ import { SelectedClusterPanel } from './SelectedClusterPanel';
 
 const CLUSTER: ClusterRef = {
   id: 1,
-  chunks: [{ txids: ['a1', 'a2'], fee: 1000, vsize: 200 }],
+  chunks: [{ txids: ['a1', 'a2'], tx_count: 2, fee: 1000, vsize: 200 }],
   total_vsize: 200,
   total_fee: 1000,
   first_seen_at: '2026-01-01T00:00:00.000Z',
@@ -179,7 +179,7 @@ describe('SelectedClusterPanel', () => {
         cluster={{
           ...CLUSTER,
           id: 2,
-          chunks: [{ txids: ['b1', 'b2'], fee: 1000, vsize: 200 }],
+          chunks: [{ txids: ['b1', 'b2'], tx_count: 2, fee: 1000, vsize: 200 }],
         }}
       />,
     );
@@ -320,8 +320,8 @@ describe('SelectedClusterPanel', () => {
         cluster={{
           ...CLUSTER,
           chunks: [
-            { txids: ['a1'], fee: 800, vsize: 100 },
-            { txids: ['a2'], fee: 200, vsize: 100 },
+            { txids: ['a1'], tx_count: 1, fee: 800, vsize: 100 },
+            { txids: ['a2'], tx_count: 1, fee: 200, vsize: 100 },
           ],
         }}
       />,
@@ -352,8 +352,8 @@ describe('SelectedClusterPanel', () => {
     const twoChunks: ClusterRef = {
       ...CLUSTER,
       chunks: [
-        { txids: ['a1'], fee: 800, vsize: 100 },
-        { txids: ['a2'], fee: 200, vsize: 100 },
+        { txids: ['a1'], tx_count: 1, fee: 800, vsize: 100 },
+        { txids: ['a2'], tx_count: 1, fee: 200, vsize: 100 },
       ],
     };
     const { rerender } = render(<SelectedClusterPanel cluster={twoChunks} />);
@@ -368,7 +368,7 @@ describe('SelectedClusterPanel', () => {
       <SelectedClusterPanel
         cluster={{
           ...CLUSTER,
-          chunks: [{ txids: ['a1', 'a2'], fee: 1000, vsize: 200 }],
+          chunks: [{ txids: ['a1', 'a2'], tx_count: 2, fee: 1000, vsize: 200 }],
         }}
       />,
     );

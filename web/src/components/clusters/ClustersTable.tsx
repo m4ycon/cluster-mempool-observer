@@ -18,6 +18,8 @@ export interface ClustersTableProps {
   onQueryChange: (query: string) => void;
   selectedId: number | null;
   onSelect: (id: number) => void;
+  /** Off where the rows carry no member txids. */
+  searchTxids: boolean;
 }
 
 const COLUMNS: readonly Column<ClusterRef, ClusterColumnKey>[] = [
@@ -88,6 +90,7 @@ export function ClustersTable({
   onQueryChange,
   selectedId,
   onSelect,
+  searchTxids,
 }: ClustersTableProps) {
   const revisionOf = (id: number) => lastUpdates.get(id)?.revision ?? 0;
 
@@ -110,13 +113,13 @@ export function ClustersTable({
       onPageChange={onPageChange}
       query={query}
       onQueryChange={onQueryChange}
-      searchExtra={searchExtra}
+      searchExtra={searchTxids ? searchExtra : undefined}
       tiebreak={tiebreak}
       selectedKey={selectedKey}
       onSelect={(c) => onSelect(c.id)}
       rowClassName={rowClassName}
       emptyLabel="awaiting cluster feed..."
-      searchPlaceholder="search id, txid..."
+      searchPlaceholder={searchTxids ? 'search id, txid...' : 'search id...'}
     />
   );
 }

@@ -44,6 +44,14 @@ impl ActiveCluster {
         self.chunks.iter().flat_map(|chunk| chunk.txids.iter())
     }
 
+    pub fn ref_without_txids(&self) -> ClusterRef {
+        let mut reference = ClusterRef::from(self);
+        for chunk in &mut reference.chunks {
+            chunk.txids = None;
+        }
+        reference
+    }
+
     fn state(&self) -> ClusterState {
         ClusterState {
             chunks: self.chunks.clone(),
@@ -75,7 +83,8 @@ fn reference(id: i64, state: &ClusterState) -> ClusterRef {
             .chunks
             .iter()
             .map(|chunk| ClusterChunkRef {
-                txids: chunk.txids.clone(),
+                txids: Some(chunk.txids.clone()),
+                tx_count: chunk.txids.len(),
                 fee: chunk.fee_sats as i64,
                 vsize: vsize_from_weight(chunk.weight as i64),
             })
@@ -257,7 +266,8 @@ mod tests {
             .expect("new");
         assert_eq!(reference.id, 1);
         assert_eq!(reference.chunks.len(), 1);
-        assert_eq!(reference.chunks[0].txids, txids(&["a", "b"]));
+        assert_eq!(reference.chunks[0].txids, Some(txids(&["a", "b"])));
+        assert_eq!(reference.chunks[0].tx_count, 2);
         assert_eq!(reference.total_vsize, 50, "weight rounded up to vbytes");
         assert_eq!(reference.total_fee, 100);
     }
@@ -323,8 +333,44 @@ mod tests {
             .collect();
         assert_eq!(
             chunks,
-            vec![(txids(&["b", "a"]), 1_000, 201), (txids(&["c"]), 50, 100)],
+            vec![
+                (Some(txids(&["b", "a"])), 1_000, 201),
+                (Some(txids(&["c"])), 50, 100)
+            ],
             "vsize rounds each chunk's weight up"
+        );
+    }
+
+    #[test]
+    fn ref_without_txids_keeps_everything_but_the_member_txids() {
+        let cluster = chunked(
+            1,
+            vec![chunk(&["b", "a"], 1_000, 801), chunk(&["c"], 50, 400)],
+        );
+        let full = ClusterRef::from(&cluster);
+        let without = cluster.ref_without_txids();
+
+        assert!(without.chunks.iter().all(|chunk| chunk.txids.is_none()));
+        let shape = |r: &ClusterRef| {
+            (
+                r.id,
+                r.chunks
+                    .iter()
+                    .map(|chunk| (chunk.tx_count, chunk.fee, chunk.vsize))
+                    .collect::<Vec<_>>(),
+                r.total_vsize,
+                r.total_fee,
+                r.first_seen_at,
+            )
+        };
+        assert_eq!(shape(&without), shape(&full));
+        assert_eq!(
+            without
+                .chunks
+                .iter()
+                .map(|chunk| chunk.tx_count)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
         );
     }
 

@@ -16,6 +16,10 @@ function rangeParams(range: ChartRange): string {
   }).toString();
 }
 
+function atParams(at: string): string {
+  return new URLSearchParams({ at: dayjs(at).toISOString() }).toString();
+}
+
 export const ApiRoutes = {
   ws: `${WS_BASE_URL}/ws`,
   health: '/health',
@@ -25,8 +29,8 @@ export const ApiRoutes = {
     `/mempool/counters?${rangeParams(range)}`,
   mempoolFeerateDiagramComparison: '/mempool/feerate-diagram/comparison',
   systemEvents: (range: ChartRange) => `/system-events?${rangeParams(range)}`,
-  clustersAt: (at: string) =>
-    `/clusters?${new URLSearchParams({ at: dayjs(at).toISOString() })}`,
+  clustersAt: (at: string) => `/clusters?${atParams(at)}`,
+  clusterAt: (id: number, at: string) => `/clusters/${id}?${atParams(at)}`,
   transactions: (txids: string[]) =>
     `/transactions?${new URLSearchParams({ txids: txids.join(',') })}`,
 } as const;

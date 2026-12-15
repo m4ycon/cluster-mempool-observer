@@ -4,8 +4,8 @@ import type { ClusterChunkRef } from '../../types/events';
 import { ChunkStrip, type ChunkStripProps } from './ChunkStrip';
 
 const CHUNKS: ClusterChunkRef[] = [
-  { txids: ['a', 'b'], fee: 3000, vsize: 300 }, // 10 s/vB
-  { txids: ['c'], fee: 500, vsize: 100 }, // 5 s/vB
+  { txids: ['a', 'b'], tx_count: 2, fee: 3000, vsize: 300 }, // 10 s/vB
+  { txids: ['c'], tx_count: 1, fee: 500, vsize: 100 }, // 5 s/vB
 ];
 
 function renderStrip(overrides: Partial<ChunkStripProps> = {}) {

@@ -43,8 +43,12 @@ pub struct ClusterRef {
 #[derive(Serialize, Deserialize, Clone, TS)]
 #[ts(export, export_to = TS_EXPORT_DIR)]
 pub struct ClusterChunkRef {
-    /// In mining order.
-    pub txids: Vec<String>,
+    /// In mining order. Absent where a list of clusters leaves members out, to be
+    /// fetched one cluster at a time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub txids: Option<Vec<String>>,
+    pub tx_count: usize,
     /// As the node reports it: modified, unlike `TransactionRef::fee`.
     #[ts(type = "number")]
     pub fee: i64,

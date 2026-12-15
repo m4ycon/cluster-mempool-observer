@@ -34,7 +34,7 @@ export function chunkColors(
     const banned = new Set<string>();
     if (i > 0) banned.add(colors[i - 1]);
 
-    for (const txid of chunk.txids) {
+    for (const txid of chunk.txids ?? []) {
       for (const parent of parentsOf(txid) ?? []) {
         const j = chunkOf.get(parent);
         if (j !== undefined && j < i) banned.add(colors[j]);

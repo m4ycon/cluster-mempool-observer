@@ -74,7 +74,7 @@ export function ChunkStrip({
             )}
           >
             <title>
-              {`chunk ${b.i + 1}/${chunks.length} · ${b.chunk.txids.length} tx${b.chunk.txids.length === 1 ? '' : 's'} · ` +
+              {`chunk ${b.i + 1}/${chunks.length} · ${b.chunk.tx_count} tx${b.chunk.tx_count === 1 ? '' : 's'} · ` +
                 `${NumberFormat.grouped(b.chunk.fee)} sats · ${NumberFormat.grouped(b.chunk.vsize)} vB · ${NumberFormat.feerate(b.rate)} s/vB`}
             </title>
             {/* Full-height hit area, so a short bar is as easy to hover as a tall one. */}

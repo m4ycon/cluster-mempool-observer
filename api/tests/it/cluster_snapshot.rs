@@ -171,13 +171,13 @@ fn rfc3339(at: OffsetDateTime) -> String {
 }
 
 #[tokio::test]
-async fn the_route_answers_with_cluster_refs() {
+async fn the_list_route_answers_with_cluster_refs_without_txids() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
     let id = insert(
         &repos,
         secs(-60),
-        vec![chunk(&["a"], 300, 400), chunk(&["b"], 100, 800)],
+        vec![chunk(&["a"], 300, 400), chunk(&["b", "c"], 100, 800)],
     )
     .await;
     let app = router::build(deps(pool).app_state());
@@ -190,8 +190,8 @@ async fn the_route_answers_with_cluster_refs() {
         json!([{
             "id": id,
             "chunks": [
-                { "txids": ["a"], "fee": 300, "vsize": 100 },
-                { "txids": ["b"], "fee": 100, "vsize": 200 },
+                { "tx_count": 1, "fee": 300, "vsize": 100 },
+                { "tx_count": 2, "fee": 100, "vsize": 200 },
             ],
             "total_vsize": 300,
             "total_fee": 400,
@@ -215,7 +215,7 @@ async fn the_cluster_route_answers_with_its_txids_at_the_version_then_current() 
         body,
         json!({
             "id": id,
-            "chunks": [{ "txids": ["a"], "fee": 300, "vsize": 100 }],
+            "chunks": [{ "txids": ["a"], "tx_count": 1, "fee": 300, "vsize": 100 }],
             "total_vsize": 100,
             "total_fee": 300,
             "first_seen_at": rfc3339(secs(-60)),

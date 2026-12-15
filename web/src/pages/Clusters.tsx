@@ -62,6 +62,11 @@ interface SnapshotClustersProps {
   onGoLive: () => void;
 }
 
+interface SnapshotSelectedPanelProps {
+  at: string;
+  clusterId: number;
+}
+
 interface ClustersViewProps {
   clusters: ClusterRef[];
   lastUpdates: Map<number, ClusterUpdate>;
@@ -127,6 +132,21 @@ function SnapshotClusters({ at, onGoLive }: SnapshotClustersProps) {
       clusters={snapshot.status === 'loaded' ? snapshot.data : NO_CLUSTERS}
       lastUpdates={NO_UPDATES}
       source={{ kind: 'snapshot', at, status: snapshot.status, onGoLive }}
+    />
+  );
+}
+
+/** The snapshot list leaves member txids out, so the selected cluster is fetched whole. */
+function SnapshotSelectedPanel({ at, clusterId }: SnapshotSelectedPanelProps) {
+  const cluster = useHttpGet<ClusterRef>(ApiRoutes.clusterAt(clusterId, at));
+  return (
+    <SelectedClusterPanel
+      cluster={cluster.status === 'loaded' ? cluster.data : undefined}
+      emptyLabel={
+        cluster.status === 'error'
+          ? 'failed to load cluster'
+          : 'loading cluster...'
+      }
     />
   );
 }
@@ -330,6 +350,7 @@ function ClustersView({ clusters, lastUpdates, source }: ClustersViewProps) {
               onQueryChange={handleQueryChange}
               selectedId={selectedId}
               onSelect={handleSelect}
+              searchTxids={source.kind === 'live'}
             />
           ) : (
             <>
@@ -369,6 +390,13 @@ function ClustersView({ clusters, lastUpdates, source }: ClustersViewProps) {
         >
           {vizType === 'histogram' ? (
             <ClusterStatsPanel stats={stats} metric={sizeMetric} />
+          ) : source.kind === 'snapshot' && selected ? (
+            // Keyed so a new selection never shows the previous cluster while it loads.
+            <SnapshotSelectedPanel
+              key={selected.id}
+              at={source.at}
+              clusterId={selected.id}
+            />
           ) : (
             <SelectedClusterPanel
               cluster={selected}

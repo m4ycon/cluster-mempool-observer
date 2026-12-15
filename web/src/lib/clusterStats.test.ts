@@ -20,7 +20,14 @@ function cluster({
   };
   return {
     ...totals,
-    chunks: [{ txids, fee: totals.total_fee, vsize: totals.total_vsize }],
+    chunks: [
+      {
+        txids,
+        tx_count: txids.length,
+        fee: totals.total_fee,
+        vsize: totals.total_vsize,
+      },
+    ],
   };
 }
 

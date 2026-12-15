@@ -1385,7 +1385,7 @@ async fn mempool_eviction_flows_into_cluster_shrink_and_ws_frame() {
     let frame_txids: Vec<String> = frame.upserted[0]
         .chunks
         .iter()
-        .flat_map(|chunk| chunk.txids.clone())
+        .flat_map(|chunk| chunk.txids.clone().expect("live frames carry txids"))
         .collect();
     assert_eq!(sorted(&frame_txids), txids(&["a", "b"]));
 }

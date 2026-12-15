@@ -87,7 +87,10 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     pub async fn snapshot_at(&self, at: OffsetDateTime) -> Result<Vec<ClusterRef>, ApiError> {
         reject_future(at)?;
         let clusters = self.cluster_repository.find_active_at(at).await?;
-        Ok(clusters.iter().map(ClusterRef::from).collect())
+        Ok(clusters
+            .iter()
+            .map(ActiveCluster::ref_without_txids)
+            .collect())
     }
 
     pub async fn cluster_at(&self, id: i64, at: OffsetDateTime) -> Result<ClusterRef, ApiError> {

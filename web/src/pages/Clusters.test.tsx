@@ -33,35 +33,35 @@ function seenAt(minutes: number): Pick<ClusterRef, 'first_seen_at'> {
 const clusters: ClusterRef[] = [
   {
     id: 1,
-    chunks: [{ txids: ['a1'], fee: 500, vsize: 100 }],
+    chunks: [{ txids: ['a1'], tx_count: 1, fee: 500, vsize: 100 }],
     total_vsize: 100,
     total_fee: 500,
     ...seenAt(1),
   },
   {
     id: 2,
-    chunks: [{ txids: ['a2'], fee: 3000, vsize: 300 }],
+    chunks: [{ txids: ['a2'], tx_count: 1, fee: 3000, vsize: 300 }],
     total_vsize: 300,
     total_fee: 3000,
     ...seenAt(2),
   },
   {
     id: 3,
-    chunks: [{ txids: ['a3'], fee: 12000, vsize: 600 }],
+    chunks: [{ txids: ['a3'], tx_count: 1, fee: 12000, vsize: 600 }],
     total_vsize: 600,
     total_fee: 12000,
     ...seenAt(3),
   },
   {
     id: 4,
-    chunks: [{ txids: ['a4'], fee: 45000, vsize: 900 }],
+    chunks: [{ txids: ['a4'], tx_count: 1, fee: 45000, vsize: 900 }],
     total_vsize: 900,
     total_fee: 45000,
     ...seenAt(4),
   },
   {
     id: 5,
-    chunks: [{ txids: ['a5'], fee: 96000, vsize: 1200 }],
+    chunks: [{ txids: ['a5'], tx_count: 1, fee: 96000, vsize: 1200 }],
     total_vsize: 1200,
     total_fee: 96000,
     ...seenAt(5),
@@ -541,7 +541,7 @@ describe('Clusters page: the selected cluster travels in the URL', () => {
     const ranked = Array.from({ length: 10 }, (_, k) => ({
       ...clusters[4],
       id: 100 + k,
-      chunks: [{ txids: [`b${k}`], fee: 96000, vsize: 1200 }],
+      chunks: [{ txids: [`b${k}`], tx_count: 1, fee: 96000, vsize: 1200 }],
     }));
     await renderClusters(`${WebRoutes.clusters}?n=10&i=1`);
     sendDelta(ranked);
@@ -564,27 +564,35 @@ describe('Clusters page: the selected cluster travels in the URL', () => {
 
 describe('Clusters page: a `t` in the URL shows the snapshot at that instant', () => {
   const AT = '2026-12-01T12:00:00Z';
+  // The list leaves member txids out; the cluster route carries them.
+  const detail: ClusterRef = {
+    id: 77,
+    chunks: [{ txids: ['s1', 's2'], tx_count: 2, fee: 700, vsize: 140 }],
+    total_vsize: 140,
+    total_fee: 700,
+    ...seenAt(-30),
+  };
   const snapshot: ClusterRef[] = [
-    {
-      id: 77,
-      chunks: [{ txids: ['s1'], fee: 700, vsize: 140 }],
-      total_vsize: 140,
-      total_fee: 700,
-      ...seenAt(-30),
-    },
+    { ...detail, chunks: [{ tx_count: 2, fee: 700, vsize: 140 }] },
   ];
 
-  function stubSnapshotFetch(ok = true): Mock {
+  function json(ok: boolean, body: unknown): Response {
+    return {
+      ok,
+      status: ok ? 200 : 500,
+      statusText: ok ? 'OK' : 'Internal Server Error',
+      json: () => Promise.resolve(body),
+    } as Response;
+  }
+
+  function stubSnapshotFetch(ok = true, detailOk = true): Mock {
     const fetchMock = vi.fn((url: string) =>
       Promise.resolve(
         url.includes('/clusters?')
-          ? ({
-              ok,
-              status: ok ? 200 : 500,
-              statusText: ok ? 'OK' : 'Internal Server Error',
-              json: () => Promise.resolve(snapshot),
-            } as Response)
-          : lookupResponse({ found: [], missing: [] }),
+          ? json(ok, snapshot)
+          : url.includes('/clusters/77?')
+            ? json(detailOk, detail)
+            : lookupResponse({ found: [], missing: [] }),
       ),
     );
     vi.stubGlobal('fetch', fetchMock);
@@ -607,6 +615,51 @@ describe('Clusters page: a `t` in the URL shows the snapshot at that instant', (
     expect(
       screen.queryByRole('button', { name: 'Pause live stream' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('fetches the selected cluster whole and looks up its txids', async () => {
+    const fetchMock = stubSnapshotFetch();
+    await renderClusters(`${WebRoutes.clusters}?t=${AT}`);
+
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls
+          .map(([url]) => url as string)
+          .filter((url) => url.includes('/transactions?'))
+          .map(requestedTxids),
+      ).toEqual([['s1', 's2']]),
+    );
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContainEqual(
+      expect.stringContaining(
+        `/clusters/77?at=${encodeURIComponent('2026-12-01T12:00:00.000Z')}`,
+      ),
+    );
+  });
+
+  it('says so when the selected cluster fails to load', async () => {
+    stubSnapshotFetch(true, false);
+    await renderClusters(`${WebRoutes.clusters}?t=${AT}`);
+
+    expect(
+      await screen.findByText('failed to load cluster'),
+    ).toBeInTheDocument();
+  });
+
+  it('counts txs from the list and searches the table by id only', async () => {
+    stubSnapshotFetch();
+    const user = userEvent.setup();
+    await renderClusters(`${WebRoutes.clusters}?v=b&t=${AT}`);
+    await screen.findByText('#77');
+
+    const row = screen.getByText('#77').closest('tr');
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText('2')).toBeInTheDocument();
+    expect(screen.getByLabelText('Search')).toHaveAttribute(
+      'placeholder',
+      'search id...',
+    );
+    await user.type(screen.getByLabelText('Search'), '77');
+    expect(screen.getByText('#77')).toBeInTheDocument();
   });
 
   it('says so when the snapshot fails to load', async () => {
@@ -692,7 +745,7 @@ describe('Clusters page: the SINGLETONS toggle', () => {
     sendDelta([
       {
         id: 6,
-        chunks: [{ txids: ['f1', 'f2'], fee: 2000, vsize: 400 }],
+        chunks: [{ txids: ['f1', 'f2'], tx_count: 2, fee: 2000, vsize: 400 }],
         total_vsize: 400,
         total_fee: 2000,
         ...seenAt(6),
@@ -840,7 +893,7 @@ describe('Clusters page: revisiting a cluster reuses its cached transactions', (
     sendDelta([
       {
         ...clusters[0],
-        chunks: [{ txids: ['a1', 'a1b'], fee: 1800, vsize: 320 }],
+        chunks: [{ txids: ['a1', 'a1b'], tx_count: 2, fee: 1800, vsize: 320 }],
         total_vsize: 320,
         total_fee: 1800,
       },

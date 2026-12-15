@@ -2,9 +2,10 @@
 
 export type ClusterChunkRef = { 
 /**
- * In mining order.
+ * In mining order. Absent where a list of clusters leaves members out, to be
+ * fetched one cluster at a time.
  */
-txids: Array<string>, 
+txids?: Array<string>, tx_count: number, 
 /**
  * As the node reports it: modified, unlike `TransactionRef::fee`.
  */

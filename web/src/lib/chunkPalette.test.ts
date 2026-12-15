@@ -3,7 +3,12 @@ import type { ClusterChunkRef } from '../types/events';
 import { CHUNK_PALETTE, chunkColors } from './chunkPalette';
 
 function chunks(...txids: string[][]): ClusterChunkRef[] {
-  return txids.map((ids) => ({ txids: ids, fee: 100, vsize: 100 }));
+  return txids.map((ids) => ({
+    txids: ids,
+    tx_count: ids.length,
+    fee: 100,
+    vsize: 100,
+  }));
 }
 
 const noParents = () => [];
