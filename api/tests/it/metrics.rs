@@ -2,8 +2,11 @@ use api::infra::router;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use shared::metrics::MetricsConfig;
 use testkit::deps::inert_deps;
 use testkit::metrics::{assert_no_series, assert_series, capture};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tower::ServiceExt;
 
 /// The real router, over inert dependencies.
@@ -106,4 +109,37 @@ fn unmatched_paths_collapse_into_one_series() {
             "raw URI leaked into a label:\n{rendered}"
         );
     }
+}
+
+/// Scrapes the real listener: the other tests render a recorder testkit builds,
+/// so they cannot see how production configures its own.
+#[tokio::test]
+async fn scrape_endpoint_serves_request_durations_as_buckets() {
+    let bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    api::infra::metrics::serve(&MetricsConfig {
+        enabled: true,
+        bind: bind.clone(),
+    })
+    .await;
+    assert_eq!(call(&app(), "/health").await, StatusCode::OK);
+
+    let mut stream = TcpStream::connect(&bind).await.unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains(
+            r#"axum_http_requests_duration_seconds_bucket{method="GET",status="200",endpoint="/health",le="+Inf"}"#
+        ),
+        "{response}"
+    );
 }
