@@ -4,3 +4,6 @@
 # for AVX2, as Ubuntu's amd64v3 gcc does by default, then faults on the
 # aligned 32-byte stores.
 CXXFLAGS = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"
+
+[registry]
+global-min-publish-age = "7 days"

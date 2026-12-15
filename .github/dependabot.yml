@@ -1,0 +1,26 @@
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      # axum-prometheus shares its recorder with ours only on the same metrics and
+      # exporter versions, and a 0.x bump counts as major, outside the group below.
+      metrics:
+        patterns: [metrics, metrics-exporter-prometheus, axum-prometheus]
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
