@@ -57,11 +57,23 @@ diesel::table! {
 }
 
 diesel::table! {
+    incomplete_txids (txid) {
+        txid -> Text,
+    }
+}
+
+diesel::table! {
     live_chunk_txids (cluster_id, version, position, txid) {
         txid -> Text,
         cluster_id -> Int8,
         version -> Int4,
         position -> Int2,
+    }
+}
+
+diesel::table! {
+    live_mempool_txids (txid) {
+        txid -> Text,
     }
 }
 
@@ -134,7 +146,9 @@ diesel::allow_tables_to_appear_in_same_query!(
     blocks,
     cluster_chunks,
     clusters,
+    incomplete_txids,
     live_chunk_txids,
+    live_mempool_txids,
     mempool_counter_samples,
     mempool_deltas,
     mempool_gauge_samples,

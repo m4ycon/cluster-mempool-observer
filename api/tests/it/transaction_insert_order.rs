@@ -9,7 +9,9 @@
 //! See issue #15.
 
 use api::db::models::{Cluster, NewCluster, NewTransaction};
-use api::db::schema::{blocks, cluster_chunks, clusters, mempool_deltas, transactions};
+use api::db::schema::{
+    blocks, cluster_chunks, clusters, live_mempool_txids, mempool_deltas, transactions,
+};
 use api::db::{
     BlockRepository, ClusterMembershipRepository, DbPool, MempoolLedgerRepository,
     TransactionRepository,
@@ -283,6 +285,12 @@ async fn write_batch_survives_a_racing_hollow_insert() {
         .execute(&mut conn)
         .await
         .expect("cleanup mempool_deltas rows");
+    diesel::delete(
+        live_mempool_txids::table.filter(live_mempool_txids::txid.like(format!("{prefix}%"))),
+    )
+    .execute(&mut conn)
+    .await
+    .expect("cleanup live_mempool_txids rows");
     diesel::delete(transactions::table.filter(transactions::txid.like(format!("{prefix}%"))))
         .execute(&mut conn)
         .await
