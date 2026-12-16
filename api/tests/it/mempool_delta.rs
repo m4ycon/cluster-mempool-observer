@@ -1,4 +1,4 @@
-//! `MempoolDeltaRepository` integration tests (snapshot reconstruction).
+//! `MempoolDeltaRepository` integration tests (the live set and delta counts).
 #![cfg(feature = "db_integration_tests")]
 
 use api::db::models::DeltaReason;
@@ -11,7 +11,7 @@ use testkit::postgres::isolated_pool;
 use time::{Duration, OffsetDateTime};
 
 #[tokio::test]
-async fn reconstruct_snapshot_folds_reasons_in_order() {
+async fn live_txids_follow_the_last_reason_across_batches() {
     let pool = isolated_pool().await;
     let mempool_repo = MempoolDeltaRepository::new(pool);
 
@@ -31,19 +31,19 @@ async fn reconstruct_snapshot_folds_reasons_in_order() {
         .await
         .expect("insert batch 2");
 
-    let mut reconstructed: Vec<String> = mempool_repo
-        .reconstruct_snapshot()
+    let mut live: Vec<String> = mempool_repo
+        .find_live_txids()
         .await
-        .expect("reconstruct")
+        .expect("find live txids")
         .into_iter()
         .collect();
-    reconstructed.sort();
+    live.sort();
 
-    assert_eq!(reconstructed, vec!["a".to_string(), "c".to_string()]);
+    assert_eq!(live, vec!["a".to_string(), "c".to_string()]);
 }
 
 #[tokio::test]
-async fn reconstruct_snapshot_drops_confirmed_txids() {
+async fn live_txids_drop_a_txid_confirmed_in_the_batch_that_added_it() {
     let pool = isolated_pool().await;
     let mempool_repo = MempoolDeltaRepository::new(pool);
 
@@ -57,24 +57,21 @@ async fn reconstruct_snapshot_drops_confirmed_txids() {
         .await
         .expect("insert batch");
 
-    let reconstructed = mempool_repo
-        .reconstruct_snapshot()
+    let live = mempool_repo
+        .find_live_txids()
         .await
-        .expect("reconstruct");
+        .expect("find live txids");
 
-    assert_eq!(
-        reconstructed,
-        std::collections::HashSet::from(["a".to_string()])
-    );
+    assert_eq!(live, std::collections::HashSet::from(["a".to_string()]));
 }
 
 #[tokio::test]
-async fn reconstruct_snapshot_keeps_a_txid_readded_after_removal() {
+async fn live_txids_keep_a_txid_readded_after_removal() {
     let pool = isolated_pool().await;
     let mempool_repo = MempoolDeltaRepository::new(pool);
 
     // a is evicted and re-enters; b re-enters and is then confirmed; c is a
-    // remove with no add in the window => {a}
+    // remove with no add => {a}
     for batch in [
         [
             MempoolDeltaFixture::new("a", DeltaReason::AddMempool).build(),
@@ -99,26 +96,60 @@ async fn reconstruct_snapshot_keeps_a_txid_readded_after_removal() {
             .expect("insert batch");
     }
 
-    let reconstructed = mempool_repo
-        .reconstruct_snapshot()
+    let live = mempool_repo
+        .find_live_txids()
         .await
-        .expect("reconstruct");
+        .expect("find live txids");
+
+    assert_eq!(live, std::collections::HashSet::from(["a".to_string()]));
+}
+
+#[tokio::test]
+async fn live_txids_obey_the_last_of_several_deltas_in_one_insert() {
+    let pool = isolated_pool().await;
+    let mempool_repo = MempoolDeltaRepository::new(pool);
+
+    mempool_repo
+        .insert_many(&[
+            MempoolDeltaFixture::new("was_live", DeltaReason::AddMempool).build(),
+            MempoolDeltaFixture::new("also_live", DeltaReason::AddMempool).build(),
+        ])
+        .await
+        .expect("seed live txids");
+    mempool_repo
+        .insert_many(&[
+            MempoolDeltaFixture::new("was_live", DeltaReason::RemoveEvicted).build(),
+            MempoolDeltaFixture::new("was_live", DeltaReason::AddMempool).build(),
+            MempoolDeltaFixture::new("also_live", DeltaReason::RemoveEvicted).build(),
+            MempoolDeltaFixture::new("also_live", DeltaReason::AddMempool).build(),
+            MempoolDeltaFixture::new("also_live", DeltaReason::RemoveConfirmed).build(),
+            MempoolDeltaFixture::new("new", DeltaReason::AddMempool).build(),
+            MempoolDeltaFixture::new("new", DeltaReason::RemoveEvicted).build(),
+            MempoolDeltaFixture::new("new", DeltaReason::AddMempool).build(),
+        ])
+        .await
+        .expect("insert batch");
+
+    let live = mempool_repo
+        .find_live_txids()
+        .await
+        .expect("find live txids");
 
     assert_eq!(
-        reconstructed,
-        std::collections::HashSet::from(["a".to_string()])
+        live,
+        std::collections::HashSet::from(["was_live".to_string(), "new".to_string()])
     );
 }
 
 #[tokio::test]
-async fn reconstruct_snapshot_is_empty_with_no_history() {
+async fn live_txids_are_empty_with_no_history() {
     let pool = isolated_pool().await;
     let mempool_repo = MempoolDeltaRepository::new(pool);
 
     let set = mempool_repo
-        .reconstruct_snapshot()
+        .find_live_txids()
         .await
-        .expect("reconstruct");
+        .expect("find live txids");
 
     assert!(set.is_empty());
 }

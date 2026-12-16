@@ -130,14 +130,14 @@ fn mempool_delta_repository_labels_every_call_site() {
             .await;
         let _ = repo.count().await;
         let _ = repo.count_adds_since(OffsetDateTime::UNIX_EPOCH).await;
-        let _ = repo.reconstruct_snapshot().await;
+        let _ = repo.find_live_txids().await;
     });
 
     for op in [
         "insert_many",
         "count",
         "count_adds_since",
-        "reconstruct_snapshot",
+        "find_live_txids",
     ] {
         expect_acquire_error(&rendered, "mempool_delta", op);
     }

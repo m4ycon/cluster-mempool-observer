@@ -135,10 +135,10 @@ impl BootstrapService {
     /// so the ledger -- and, once it ticks, the reconciler -- produces exactly the
     /// add/remove delta between the two.
     pub async fn setup_mempool_snapshot(&self) -> Option<MempoolReconciliation> {
-        let prev = match self.mempool_delta_repository.reconstruct_snapshot().await {
+        let prev = match self.mempool_delta_repository.find_live_txids().await {
             Ok(set) => set,
             Err(e) => {
-                tracing::error!("bootstrap: failed to reconstruct mempool snapshot: {e}");
+                tracing::error!("bootstrap: failed to read the persisted live mempool: {e}");
                 return None;
             }
         };

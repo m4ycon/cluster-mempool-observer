@@ -161,9 +161,9 @@ async fn bootstrap_on_empty_db_records_live_mempool_and_seeds_snapshot() {
         "one reconciliation delta"
     );
     assert_eq!(
-        repos.mempool_delta.reconstruct_snapshot().await.unwrap(),
+        repos.mempool_delta.find_live_txids().await.unwrap(),
         live,
-        "log reconstructs to the live set"
+        "deltas leave the live set"
     );
     assert_eq!(
         repos
@@ -335,9 +335,9 @@ async fn bootstrap_records_only_the_diff_between_past_and_live_state() {
     assert_eq!(live_txids, live, "ledger reflects live mempool");
 
     assert_eq!(
-        mempool_delta_repo.reconstruct_snapshot().await.unwrap(),
+        mempool_delta_repo.find_live_txids().await.unwrap(),
         live,
-        "log reconstructs to live: tx2 added, stale removed, tx1 untouched"
+        "deltas leave the live set: tx2 added, stale removed, tx1 untouched"
     );
     assert_eq!(
         mempool_delta_repo.count().await.unwrap(),

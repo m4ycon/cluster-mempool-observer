@@ -2,16 +2,12 @@ use super::{MEMPOOL_DELTA_INSERT_CHUNK_SIZE, RepoResult};
 use crate::db::instrument::query;
 use crate::db::models::{DeltaDirection, DeltaReason, NewMempoolDelta};
 use crate::db::pool::DbPool;
-use crate::db::schema::mempool_deltas;
+use crate::db::schema::{live_mempool_txids, mempool_deltas};
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Timestamptz};
 use diesel_async::RunQueryDsl;
-use futures::TryStreamExt;
 use std::collections::HashSet;
-use time::{Duration, OffsetDateTime};
-
-/// Replay horizon for snapshot reconstruction. Bitcoin Core `-mempoolexpiry` defaults to 14 days.
-const SNAPSHOT_REPLAY_WINDOW: Duration = Duration::days(15);
+use time::OffsetDateTime;
 
 const REPO_LABEL: &str = "mempool_delta";
 
@@ -102,36 +98,15 @@ impl MempoolDeltaRepository {
         Ok((counts.added_txs, counts.confirmed_txs, counts.evicted_txs))
     }
 
-    pub async fn reconstruct_snapshot(&self) -> RepoResult<HashSet<String>> {
-        let cutoff = OffsetDateTime::now_utc() - SNAPSHOT_REPLAY_WINDOW;
-        // Folds rows as they stream in instead of collecting the window first,
-        // so peak memory follows the live mempool rather than the replay window.
-        // The price is holding the pooled connection until the fold ends.
-        query(
-            &self.pool,
-            REPO_LABEL,
-            "reconstruct_snapshot",
-            async |conn| {
-                mempool_deltas::table
-                    .filter(mempool_deltas::created_at.ge(cutoff))
-                    .order(mempool_deltas::id.asc())
-                    .select((mempool_deltas::txid, mempool_deltas::reason))
-                    .load_stream::<(String, DeltaReason)>(conn)
-                    .await?
-                    .try_fold(HashSet::new(), |mut snapshot, (txid, reason)| async move {
-                        match reason.direction() {
-                            DeltaDirection::Add => {
-                                snapshot.insert(txid);
-                            }
-                            DeltaDirection::Remove => {
-                                snapshot.remove(&txid);
-                            }
-                        }
-                        Ok(snapshot)
-                    })
-                    .await
-            },
-        )
-        .await
+    /// The txids whose last delta is an add: what the database believes is in the mempool.
+    pub async fn find_live_txids(&self) -> RepoResult<HashSet<String>> {
+        let txids: Vec<String> = query(&self.pool, REPO_LABEL, "find_live_txids", async |conn| {
+            live_mempool_txids::table
+                .select(live_mempool_txids::txid)
+                .load(conn)
+                .await
+        })
+        .await?;
+        Ok(txids.into_iter().collect())
     }
 }
