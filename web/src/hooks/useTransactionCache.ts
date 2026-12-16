@@ -69,6 +69,7 @@ export function useTransactionCache(txids: string[]): TransactionCache {
   useEffect(() => {
     const wanted = key === '' ? [] : key.split(',');
     const wantedSet = new Set(wanted);
+    setError(null);
 
     const attempt = () => {
       const current = cacheRef.current;

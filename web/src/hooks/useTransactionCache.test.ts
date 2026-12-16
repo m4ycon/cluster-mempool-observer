@@ -158,6 +158,28 @@ describe('useTransactionCache', () => {
     expect(result.current.txs.has('b')).toBe(false);
   });
 
+  it('drops the error of other txids when it has all the wanted ones cached', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        requestedTxids(url).includes('b')
+          ? Promise.reject(new Error('offline'))
+          : Promise.resolve(lookupResponse({ found: [tx('a')], missing: [] })),
+      ),
+    );
+    const { result, rerender } = renderHook(
+      ({ txids }) => useTransactionCache(txids),
+      { initialProps: { txids: ['a'] } },
+    );
+    await waitFor(() => expect(result.current.txs.has('a')).toBe(true));
+    rerender({ txids: ['b'] });
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+
+    rerender({ txids: ['a'] });
+
+    await waitFor(() => expect(result.current.error).toBeNull());
+  });
+
   it('aborts the in-flight request on unmount without setting state', () => {
     let signal: AbortSignal | undefined;
     vi.stubGlobal(
