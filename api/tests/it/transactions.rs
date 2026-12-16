@@ -1,12 +1,16 @@
 #![cfg(feature = "db_integration_tests")]
 
-use api::db::models::{BackfillNeeds, NewTransaction, Transaction};
+use api::db::models::{BackfillNeeds, DeltaReason, NewTransaction, Transaction};
 use api::db::schema::transactions;
-use api::db::{TRANSACTION_INSERT_CHUNK_SIZE, TransactionRepository};
+use api::db::{
+    BlockRepository, DbPool, MempoolDeltaRepository, TRANSACTION_INSERT_CHUNK_SIZE,
+    TransactionRepository,
+};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use testkit::fixtures::{
-    MempoolEntryFixture, RawTxFixture, TX_FEE, TX_WEIGHT, TxFixture, seed_txs,
+    MempoolDeltaFixture, MempoolEntryFixture, NewBlockFixture, RawTxFixture, TX_FEE, TX_WEIGHT,
+    TxFixture, seed_txs,
 };
 use testkit::postgres::isolated_pool;
 use time::OffsetDateTime;
@@ -336,6 +340,120 @@ async fn insert_many_fills_only_the_missing_fee_of_a_row_already_stored() {
 
     let new = stored(&repo, "new").await;
     assert_eq!((new.fee, new.weight), (Some(40), 1_000));
+}
+
+async fn incomplete_live(repo: &TransactionRepository) -> Vec<String> {
+    let mut txids = repo
+        .find_incomplete_live_txids()
+        .await
+        .expect("find incomplete live txids");
+    txids.sort();
+    txids
+}
+
+async fn enter_mempool(pool: &DbPool, txids: &[&str]) {
+    let deltas: Vec<_> = txids
+        .iter()
+        .map(|txid| MempoolDeltaFixture::added(txid).build())
+        .collect();
+    MempoolDeltaRepository::new(pool.clone())
+        .insert_many(&deltas)
+        .await
+        .expect("insert adds");
+}
+
+#[tokio::test]
+async fn incomplete_live_txids_agree_with_backfill_needs_for_every_stored_shape() {
+    let pool = isolated_pool().await;
+    let repo = TransactionRepository::new(pool.clone());
+
+    let mut txids = Vec::new();
+    for fee in [None, Some(0), Some(TX_FEE)] {
+        for weight in [0, TX_WEIGHT] {
+            for parents in [None, Some(&[][..]), Some(&["parent"][..])] {
+                let txid = format!("{fee:?}-{weight}-{parents:?}");
+                let mut tx = TxFixture::new(&txid).with_fee(fee).with_weight(weight);
+                if let Some(parents) = parents {
+                    tx = tx.with_input_txids(parents);
+                }
+                repo.insert(&tx.build()).await.expect("insert row");
+                txids.push(txid);
+            }
+        }
+    }
+    let borrowed: Vec<&str> = txids.iter().map(String::as_str).collect();
+    enter_mempool(&pool, &borrowed).await;
+
+    let mut expected: Vec<String> = repo
+        .find_fills_by_txids(&txids)
+        .await
+        .expect("find fills")
+        .into_iter()
+        .filter(|(_, fill)| fill.backfill_needs().is_some())
+        .map(|(txid, _)| txid)
+        .collect();
+    expected.sort();
+
+    assert_eq!(
+        incomplete_live(&repo).await,
+        expected,
+        "`tx_is_incomplete` no longer matches `backfill_needs`: redefine it and refill \
+         `incomplete_txids` in a new migration"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_live_txids_drop_a_row_only_once_it_lacks_nothing() {
+    let pool = isolated_pool().await;
+    let repo = TransactionRepository::new(pool.clone());
+    seed_txs(&repo, &["backfilled", "mined", "upserted"]).await;
+    enter_mempool(&pool, &["backfilled", "mined", "upserted"]).await;
+
+    repo.backfill_raw("backfilled", &["parent".to_string()], TX_WEIGHT)
+        .await
+        .expect("backfill raw");
+    repo.insert_many(&[NewTransaction::from(
+        &MempoolEntryFixture::new("upserted").build(),
+    )])
+    .await
+    .expect("upsert a fee");
+    assert_eq!(
+        incomplete_live(&repo).await,
+        ["backfilled", "mined", "upserted"],
+        "each row still lacks something"
+    );
+
+    repo.backfill_fee("backfilled", TX_FEE)
+        .await
+        .expect("backfill fee");
+    BlockRepository::new(pool.clone())
+        .insert_with_transactions(
+            &NewBlockFixture::new("block", 1).build(),
+            &[TxFixture::new("mined")
+                .sized()
+                .with_input_txids(&["parent"])
+                .with_confirmed_at_block("block")
+                .build()],
+        )
+        .await
+        .expect("confirm in a block");
+    // the upsert only filled its fee: parents and weight are still missing
+    assert_eq!(incomplete_live(&repo).await, ["upserted"]);
+}
+
+#[tokio::test]
+async fn incomplete_live_txids_leave_out_a_tx_that_left_the_mempool() {
+    let pool = isolated_pool().await;
+    let repo = TransactionRepository::new(pool.clone());
+    seed_txs(&repo, &["evicted", "live", "never_entered"]).await;
+    enter_mempool(&pool, &["evicted", "live"]).await;
+
+    MempoolDeltaRepository::new(pool)
+        .insert_many(&[MempoolDeltaFixture::new("evicted", DeltaReason::RemoveEvicted).build()])
+        .await
+        .expect("evict");
+
+    assert_eq!(incomplete_live(&repo).await, ["live"]);
 }
 
 #[tokio::test]

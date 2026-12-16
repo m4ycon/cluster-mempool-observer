@@ -176,27 +176,50 @@ impl BootstrapService {
             );
         }
 
+        let kept_incomplete = self.find_kept_incomplete(&live).await;
+
         // The reconciler only ever learns about a txid through the journal, so
         // fee/weight from `getrawmempool verbose` would never reach it; upsert
-        // those rows ourselves, or every added txid lands without them. Every
-        // live entry goes in, not just the added ones: a row stored before its
-        // fee was known gets it here, ahead of the reconciler's flush, sparing
-        // the backfill a `getmempoolentry`. This never touches `mempool_deltas`,
-        // which stays the reconciler's alone.
-        let rows: Vec<NewTransaction> = entries.values().map(NewTransaction::from).collect();
+        // those rows ourselves, or every added txid lands without them. The
+        // incomplete rows go in too: one stored before its fee was known gets it
+        // here, sparing the backfill a `getmempoolentry`. This never touches
+        // `mempool_deltas`, which stays the reconciler's alone.
+        let rows: Vec<NewTransaction> = added
+            .iter()
+            .chain(&kept_incomplete)
+            .map(|txid| NewTransaction::from(&entries[txid]))
+            .collect();
         if let Err(e) = self.transaction_repository.insert_many(&rows).await {
             tracing::error!("bootstrap: failed to upsert live mempool transactions: {e}");
         }
 
-        // Ensure any live txids that were already in the database but not yet
-        // fully backfilled are queued for backfill.
-        let kept: Vec<String> = live.intersection(&prev).cloned().collect();
-        self.queue_incomplete_backfills(&kept).await;
+        // No reconciliation delta will bring these back, so whatever they still
+        // lack has to be queued here.
+        self.queue_incomplete_backfills(&kept_incomplete).await;
 
         self.mempool_ledger.seed(prev);
         self.mempool_ledger.submit_authoritative(live);
 
         Some(reconciliation)
+    }
+
+    async fn find_kept_incomplete(&self, live: &HashSet<String>) -> Vec<String> {
+        match self
+            .transaction_repository
+            .find_incomplete_live_txids()
+            .await
+        {
+            Ok(txids) => txids
+                .into_iter()
+                .filter(|txid| live.contains(txid))
+                .collect(),
+            Err(e) => {
+                tracing::error!(
+                    "bootstrap: failed to read which live transactions are incomplete: {e}"
+                );
+                Vec::new()
+            }
+        }
     }
 
     async fn queue_incomplete_backfills(&self, txids: &[String]) {

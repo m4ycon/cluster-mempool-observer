@@ -2,7 +2,7 @@ use super::RepoResult;
 use crate::db::instrument::query;
 use crate::db::models::{NewTransaction, StoredTxFill, Transaction};
 use crate::db::pool::DbPool;
-use crate::db::schema::{blocks, transactions};
+use crate::db::schema::{blocks, incomplete_txids, live_mempool_txids, transactions};
 use diesel::prelude::*;
 use diesel::upsert::excluded;
 use diesel_async::{AsyncConnection, RunQueryDsl};
@@ -61,6 +61,25 @@ impl TransactionRepository {
                             transactions::fee.is_not_null(),
                         ),
                     ))
+                    .load(conn)
+                    .await
+            },
+        )
+        .await
+    }
+
+    pub async fn find_incomplete_live_txids(&self) -> RepoResult<Vec<String>> {
+        query(
+            &self.pool,
+            REPO_LABEL,
+            "find_incomplete_live_txids",
+            async |conn| {
+                incomplete_txids::table
+                    .inner_join(
+                        live_mempool_txids::table
+                            .on(live_mempool_txids::txid.eq(incomplete_txids::txid)),
+                    )
+                    .select(incomplete_txids::txid)
                     .load(conn)
                     .await
             },

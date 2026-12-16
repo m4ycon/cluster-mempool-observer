@@ -114,9 +114,15 @@ fn transaction_repository_labels_every_call_site() {
         let _ = repo.existing_txids(&txids).await;
         let _ = repo.insert(&NewTransaction::hollow("a")).await;
         let _ = repo.get_cluster_ids_by_txids(&txids).await;
+        let _ = repo.find_incomplete_live_txids().await;
     });
 
-    for op in ["existing_txids", "insert", "get_cluster_ids_by_txids"] {
+    for op in [
+        "existing_txids",
+        "insert",
+        "get_cluster_ids_by_txids",
+        "find_incomplete_live_txids",
+    ] {
         expect_acquire_error(&rendered, "transaction", op);
     }
 }
