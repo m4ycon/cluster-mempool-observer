@@ -13,7 +13,7 @@ import { SnapshotProgress } from '../components/clusters/SnapshotProgress';
 import type { ClusterUpdate } from '../hooks/useClusterDeltaSocket';
 import { useClusterDeltaSocket } from '../hooks/useClusterDeltaSocket';
 import { useClusterSnapshot } from '../hooks/useClusterSnapshot';
-import { useHttpGet } from '../hooks/useHttpGet';
+import { useImmutableHttpGet } from '../hooks/useImmutableHttpGet';
 import { clusterTxCount } from '../lib/clusterChunks';
 import { histogramLayout } from '../lib/clusterHistogram';
 import { packLayout, treemapLayout } from '../lib/clusterLayout';
@@ -148,7 +148,9 @@ function SnapshotClusters({ at, onGoLive }: SnapshotClustersProps) {
 
 /** The snapshot list leaves member txids out, so the selected cluster is fetched whole. */
 function SnapshotSelectedPanel({ at, clusterId }: SnapshotSelectedPanelProps) {
-  const cluster = useHttpGet<ClusterRef>(ApiRoutes.clusterAt(clusterId, at));
+  const cluster = useImmutableHttpGet<ClusterRef>(
+    ApiRoutes.clusterAt(clusterId, at),
+  );
   return (
     <SelectedClusterPanel
       cluster={cluster.status === 'loaded' ? cluster.data : undefined}
@@ -401,12 +403,7 @@ function ClustersView({ clusters, lastUpdates, source }: ClustersViewProps) {
           {vizType === 'histogram' ? (
             <ClusterStatsPanel stats={stats} metric={sizeMetric} />
           ) : source.kind === 'snapshot' && selected ? (
-            // Keyed so a new selection never shows the previous cluster while it loads.
-            <SnapshotSelectedPanel
-              key={selected.id}
-              at={source.at}
-              clusterId={selected.id}
-            />
+            <SnapshotSelectedPanel at={source.at} clusterId={selected.id} />
           ) : (
             <SelectedClusterPanel
               cluster={selected}

@@ -662,6 +662,67 @@ describe('Clusters page: a `t` in the URL shows the snapshot at that instant', (
     ).toBeInTheDocument();
   });
 
+  it('fetches each cluster once, showing no other while it loads', async () => {
+    const ids = [77, 78];
+    let answer78!: () => void;
+    const answering78 = new Promise<void>((resolve) => {
+      answer78 = resolve;
+    });
+    const list = ndjson(
+      { event: 'total', payload: ids.length },
+      { event: 'clusters', payload: ids.map((id) => ({ ...snapshot[0], id })) },
+      { event: 'done' },
+    );
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/clusters?')) return new Response(list);
+      if (url.includes('/transactions?')) {
+        return lookupResponse({
+          found: requestedTxids(url).map((txid) => tx(txid)),
+          missing: [],
+        });
+      }
+      const id = Number(/clusters\/(\d+)/.exec(url)?.[1]);
+      if (id === 78) await answering78;
+      return json(true, {
+        ...detail,
+        id,
+        chunks: [{ ...detail.chunks[0], txids: [`${id}a`, `${id}b`] }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    await renderClusters(`${WebRoutes.clusters}?v=b&t=${AT}`);
+    const open = async (id: number) =>
+      user.click(await screen.findByRole('cell', { name: `#${id}` }));
+    const shows = (id: number) =>
+      waitFor(() =>
+        expect(screen.getAllByTestId('txid-row')[0]).toHaveTextContent(
+          `${id}a`,
+        ),
+      );
+
+    await open(77);
+    await shows(77);
+    await open(78);
+    expect(screen.getByText('loading cluster...')).toBeInTheDocument();
+    expect(screen.queryByTestId('txid-row')).not.toBeInTheDocument();
+    answer78();
+    await shows(78);
+    for (const id of ids) {
+      await open(id);
+      await shows(id);
+    }
+
+    const paths = fetchMock.mock.calls.map(([url]) => url);
+    expect(paths.filter((url) => url.includes('/clusters/'))).toHaveLength(2);
+    expect(
+      paths.filter((url) => url.includes('/transactions?')).map(requestedTxids),
+    ).toEqual([
+      ['77a', '77b'],
+      ['78a', '78b'],
+    ]);
+  });
+
   it('counts txs from the list and searches the table by id only', async () => {
     stubSnapshotFetch();
     const user = userEvent.setup();
