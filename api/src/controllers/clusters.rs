@@ -1,7 +1,9 @@
 use crate::error::ApiError;
+use crate::infra::ndjson::ndjson;
 use crate::infra::state::{AppClusterService, AppRouter};
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::response::Response;
 use axum::routing::get;
 use serde::Deserialize;
 use shared::events::ClusterRef;
@@ -24,12 +26,13 @@ struct SnapshotQuery {
     at: OffsetDateTime,
 }
 
-/// The clusters active at `at`, as the database recorded them.
+/// The clusters active at `at`, as the database recorded them, streamed as
+/// `ClusterSnapshotEvent` lines.
 async fn clusters(
     State(service): State<AppClusterService>,
     Query(query): Query<SnapshotQuery>,
-) -> Result<Json<Vec<ClusterRef>>, ApiError> {
-    Ok(Json(service.snapshot_at(query.at).await?))
+) -> Result<Response, ApiError> {
+    Ok(ndjson(service.snapshot_at(query.at)?))
 }
 
 /// Cluster `id` as it stood at `at`, with its member txids.

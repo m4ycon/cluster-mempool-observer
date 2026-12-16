@@ -6,6 +6,7 @@ export type { ClientFrame } from './generated/ClientFrame';
 export type { ClusterChunkRef } from './generated/ClusterChunkRef';
 export type { ClusterDeltaEvent } from './generated/ClusterDeltaEvent';
 export type { ClusterRef } from './generated/ClusterRef';
+export type { ClusterSnapshotEvent } from './generated/ClusterSnapshotEvent';
 export type { MempoolDeltaEvent } from './generated/MempoolDeltaEvent';
 export type { MempoolStatsEvent } from './generated/MempoolStatsEvent';
 export type { NewBlockInfoEvent } from './generated/NewBlockInfoEvent';

@@ -64,6 +64,17 @@ pub struct ClusterDeltaEvent {
     pub removed: Vec<i64>,
 }
 
+/// One line of a cluster snapshot, sent as it is read: the total first, then
+/// the clusters in batches. Without a final `Done` the list is incomplete.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(tag = "event", content = "payload", rename_all = "snake_case")]
+#[ts(export, export_to = TS_EXPORT_DIR)]
+pub enum ClusterSnapshotEvent {
+    Total(usize),
+    Clusters(Vec<ClusterRef>),
+    Done,
+}
+
 impl std::fmt::Debug for ClusterDeltaEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

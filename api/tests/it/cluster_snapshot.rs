@@ -5,6 +5,8 @@ use api::db::{ClusterVersionUpdate, Repos};
 use api::infra::router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use diesel_async::RunQueryDsl;
+use futures::TryStreamExt;
 use serde_json::{Value, json};
 use shared::models::ClusterChunk;
 use shared::snapshot::ActiveCluster;
@@ -60,9 +62,12 @@ async fn evict(repos: &Repos, cluster_id: i64, at: OffsetDateTime) {
 }
 
 async fn active_at(repos: &Repos, at: OffsetDateTime) -> Vec<ActiveCluster> {
-    let mut clusters = repos.cluster.find_active_at(at).await.expect("query");
-    clusters.sort_by_key(|cluster| cluster.id);
-    clusters
+    active_batches_at(repos, at).await.1.concat()
+}
+
+async fn active_batches_at(repos: &Repos, at: OffsetDateTime) -> (usize, Vec<Vec<ActiveCluster>>) {
+    let (total, batches) = repos.cluster.find_active_at(at).await.expect("query");
+    (total, batches.try_collect().await.expect("batches"))
 }
 
 fn ids(clusters: &[ActiveCluster]) -> Vec<i64> {
@@ -118,6 +123,34 @@ async fn only_clusters_seen_by_the_instant_and_not_yet_closed_are_in_it() {
 }
 
 #[tokio::test]
+async fn the_active_clusters_come_in_id_ordered_batches_that_add_up_to_the_total() {
+    let pool = isolated_pool().await;
+    let mut conn = pool.get().await.expect("connection");
+    diesel::sql_query(
+        "WITH seeded AS ( \
+             INSERT INTO clusters (total_fee, total_weight, first_seen_at, status, version) \
+             SELECT 100, 400, to_timestamp(0), 'active', 1 FROM generate_series(1, 1001) \
+             RETURNING id) \
+         INSERT INTO cluster_chunks \
+             (cluster_id, version, position, fee, weight, txids, live, created_at) \
+         SELECT id, 1, 0, 100, 400, ARRAY['tx' || id], true, to_timestamp(0) FROM seeded",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("seed");
+    drop(conn);
+
+    let (total, batches) = active_batches_at(&Repos::new(pool), secs(0)).await;
+
+    assert_eq!(total, 1001);
+    assert_eq!(
+        batches.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![500, 500, 1]
+    );
+    assert!(ids(&batches.concat()).is_sorted());
+}
+
+#[tokio::test]
 async fn find_active_by_id_at_agrees_with_find_active_at() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool);
@@ -156,14 +189,27 @@ async fn find_active_by_id_at_agrees_with_find_active_at() {
 }
 
 async fn get(app: &axum::Router, path: &str) -> (StatusCode, Value) {
+    let (status, body) = get_text(app, path).await;
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+async fn get_text(app: &axum::Router, path: &str) -> (StatusCode, String) {
     let request = Request::builder().uri(path).body(Body::empty()).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, body)
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
+async fn get_events(app: &axum::Router, at: OffsetDateTime) -> (StatusCode, Vec<Value>) {
+    let (status, body) = get_text(app, &format!("/clusters?at={}", rfc3339(at))).await;
+    let events = body
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON event per line"))
+        .collect();
+    (status, events)
 }
 
 fn rfc3339(at: OffsetDateTime) -> String {
@@ -171,7 +217,7 @@ fn rfc3339(at: OffsetDateTime) -> String {
 }
 
 #[tokio::test]
-async fn the_list_route_answers_with_cluster_refs_without_txids() {
+async fn the_list_route_streams_the_total_then_cluster_refs_without_txids() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
     let id = insert(
@@ -182,21 +228,41 @@ async fn the_list_route_answers_with_cluster_refs_without_txids() {
     .await;
     let app = router::build(deps(pool).app_state());
 
-    let (status, body) = get(&app, &format!("/clusters?at={}", rfc3339(secs(0)))).await;
+    let (status, events) = get_events(&app, secs(0)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body,
-        json!([{
-            "id": id,
-            "chunks": [
-                { "tx_count": 1, "fee": 300, "vsize": 100 },
-                { "tx_count": 2, "fee": 100, "vsize": 200 },
-            ],
-            "total_vsize": 300,
-            "total_fee": 400,
-            "first_seen_at": rfc3339(secs(-60)),
-        }])
+        events,
+        vec![
+            json!({ "event": "total", "payload": 1 }),
+            json!({ "event": "clusters", "payload": [{
+                "id": id,
+                "chunks": [
+                    { "tx_count": 1, "fee": 300, "vsize": 100 },
+                    { "tx_count": 2, "fee": 100, "vsize": 200 },
+                ],
+                "total_vsize": 300,
+                "total_fee": 400,
+                "first_seen_at": rfc3339(secs(-60)),
+            }] }),
+            json!({ "event": "done" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_list_route_finishes_when_no_cluster_was_active() {
+    let app = router::build(deps(isolated_pool().await).app_state());
+
+    let (status, events) = get_events(&app, secs(0)).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        events,
+        vec![
+            json!({ "event": "total", "payload": 0 }),
+            json!({ "event": "done" }),
+        ]
     );
 }
 

@@ -17,7 +17,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebRoutes } from '../lib/routes';
 import { routeTree } from '../router';
 import { lookupResponse, requestedTxids, tx } from '../test/transactions';
-import type { ClusterDeltaEvent, ClusterRef } from '../types/events';
+import type {
+  ClusterDeltaEvent,
+  ClusterRef,
+  ClusterSnapshotEvent,
+} from '../types/events';
 import { SLIDER_COMMIT_MS } from './Clusters';
 
 const SEEN_BASE = Date.parse('2026-01-01T00:00:00.000Z');
@@ -585,11 +589,24 @@ describe('Clusters page: a `t` in the URL shows the snapshot at that instant', (
     } as Response;
   }
 
-  function stubSnapshotFetch(ok = true, detailOk = true): Mock {
+  function ndjson(...events: ClusterSnapshotEvent[]): string {
+    return events.map((event) => `${JSON.stringify(event)}\n`).join('');
+  }
+
+  const wholeSnapshot = ndjson(
+    { event: 'total', payload: 1 },
+    { event: 'clusters', payload: snapshot },
+    { event: 'done' },
+  );
+
+  function stubSnapshotFetch(
+    list: () => Response = () => new Response(wholeSnapshot),
+    detailOk = true,
+  ): Mock {
     const fetchMock = vi.fn((url: string) =>
       Promise.resolve(
         url.includes('/clusters?')
-          ? json(ok, snapshot)
+          ? list()
           : url.includes('/clusters/77?')
             ? json(detailOk, detail)
             : lookupResponse({ found: [], missing: [] }),
@@ -637,7 +654,7 @@ describe('Clusters page: a `t` in the URL shows the snapshot at that instant', (
   });
 
   it('says so when the selected cluster fails to load', async () => {
-    stubSnapshotFetch(true, false);
+    stubSnapshotFetch(undefined, false);
     await renderClusters(`${WebRoutes.clusters}?t=${AT}`);
 
     expect(
@@ -662,11 +679,67 @@ describe('Clusters page: a `t` in the URL shows the snapshot at that instant', (
     expect(screen.getByText('#77')).toBeInTheDocument();
   });
 
-  it('says so when the snapshot fails to load', async () => {
-    stubSnapshotFetch(false);
-    await renderClusters(`${WebRoutes.clusters}?t=${AT}`);
+  it('shows how much has arrived, and the clusters only once all have', async () => {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const send = (text: string) =>
+      act(async () => body.enqueue(new TextEncoder().encode(text)));
+    stubSnapshotFetch(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              body = controller;
+            },
+          }),
+        ),
+    );
+    await renderClusters(`${WebRoutes.clusters}?v=b&t=${AT}`);
+
+    const bar = await screen.findByRole('progressbar');
+    expect(bar).not.toHaveAttribute('aria-valuenow');
+    expect(screen.getByText('finding clusters...')).toBeInTheDocument();
+
+    await send(
+      ndjson(
+        { event: 'total', payload: 2 },
+        { event: 'clusters', payload: snapshot },
+      ),
+    );
+    expect(await screen.findByText('1 / 2')).toBeInTheDocument();
+    expect(bar).toHaveAttribute('aria-valuenow', '1');
+    expect(screen.queryByText('#77')).not.toBeInTheDocument();
+
+    await send(
+      ndjson(
+        { event: 'clusters', payload: [{ ...snapshot[0], id: 78 }] },
+        { event: 'done' },
+      ),
+    );
+    await act(async () => body.close());
+    expect(await screen.findByText('#77')).toBeInTheDocument();
+    expect(screen.getByText('#78')).toBeInTheDocument();
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['the request fails', () => new Response(null, { status: 500 })],
+    [
+      'the list stops before its end',
+      () =>
+        new Response(
+          ndjson(
+            { event: 'total', payload: 1 },
+            { event: 'clusters', payload: snapshot },
+          ),
+        ),
+    ],
+  ])('says so, with no clusters, when %s', async (_case, list) => {
+    stubSnapshotFetch(list);
+    await renderClusters(`${WebRoutes.clusters}?v=b&t=${AT}`);
 
     expect(await screen.findByText(/FAILED TO LOAD/)).toBeInTheDocument();
+    expect(screen.queryByText('#77')).not.toBeInTheDocument();
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
   });
 
   it('goes back to the live feed and drops `t` from the URL', async () => {

@@ -9,8 +9,10 @@ import { ClusterLegend } from '../components/clusters/ClusterLegend';
 import { ClusterStatsPanel } from '../components/clusters/ClusterStatsPanel';
 import { ClustersTable } from '../components/clusters/ClustersTable';
 import { SelectedClusterPanel } from '../components/clusters/SelectedClusterPanel';
+import { SnapshotProgress } from '../components/clusters/SnapshotProgress';
 import type { ClusterUpdate } from '../hooks/useClusterDeltaSocket';
 import { useClusterDeltaSocket } from '../hooks/useClusterDeltaSocket';
+import { useClusterSnapshot } from '../hooks/useClusterSnapshot';
 import { useHttpGet } from '../hooks/useHttpGet';
 import { clusterTxCount } from '../lib/clusterChunks';
 import { histogramLayout } from '../lib/clusterHistogram';
@@ -126,13 +128,21 @@ const NO_CLUSTERS: ClusterRef[] = [];
 const NO_UPDATES = new Map<number, ClusterUpdate>();
 
 function SnapshotClusters({ at, onGoLive }: SnapshotClustersProps) {
-  const snapshot = useHttpGet<ClusterRef[]>(ApiRoutes.clustersAt(at));
+  const snapshot = useClusterSnapshot(at);
+
   return (
-    <ClustersView
-      clusters={snapshot.status === 'loaded' ? snapshot.data : NO_CLUSTERS}
-      lastUpdates={NO_UPDATES}
-      source={{ kind: 'snapshot', at, status: snapshot.status, onGoLive }}
-    />
+    <>
+      <ClustersView
+        clusters={
+          snapshot.status === 'loaded' ? snapshot.clusters : NO_CLUSTERS
+        }
+        lastUpdates={NO_UPDATES}
+        source={{ kind: 'snapshot', at, status: snapshot.status, onGoLive }}
+      />
+      {snapshot.status === 'loading' && (
+        <SnapshotProgress received={snapshot.received} total={snapshot.total} />
+      )}
+    </>
   );
 }
 

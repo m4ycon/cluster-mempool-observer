@@ -8,12 +8,15 @@ use crate::db::schema::{cluster_chunks, clusters, live_chunk_txids};
 use diesel::prelude::*;
 use diesel::sql_types::{Array, BigInt, Timestamptz};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use futures::{Stream, StreamExt, stream};
 use shared::models::ClusterChunk;
 use shared::snapshot::ActiveCluster;
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
 const REPO_LABEL: &str = "cluster";
+
+const ACTIVE_AT_CLUSTERS_BATCH_SIZE: usize = 500;
 
 #[derive(Clone)]
 pub struct ClusterRepository {
@@ -132,23 +135,49 @@ impl ClusterRepository {
     }
 
     /// Every cluster active at `at` (seen by then and not yet closed), each
-    /// at the newest version written by then.
-    pub async fn find_active_at(&self, at: OffsetDateTime) -> RepoResult<Vec<ActiveCluster>> {
-        query(&self.pool, REPO_LABEL, "find_active_at", async |conn| {
-            // Index-only on clusters_closed_at_idx: read no column it lacks.
-            let seen: Vec<ClusterSeenRow> = diesel::sql_query(
-                "SELECT id, first_seen_at FROM clusters \
-                  WHERE closed_at > $1 AND first_seen_at <= $1 \
-                 UNION ALL \
-                 SELECT id, first_seen_at FROM clusters \
-                  WHERE closed_at IS NULL AND first_seen_at <= $1",
-            )
-            .bind::<Timestamptz, _>(at)
-            .load(conn)
+    /// at the newest version written by then: how many there are, then the
+    /// clusters in batches, each queried only when the stream is polled for it.
+    pub async fn find_active_at(
+        &self,
+        at: OffsetDateTime,
+    ) -> RepoResult<(
+        usize,
+        impl Stream<Item = RepoResult<Vec<ActiveCluster>>> + use<>,
+    )> {
+        let mut seen: Vec<ClusterSeenRow> =
+            query(&self.pool, REPO_LABEL, "find_active_at", async |conn| {
+                // Index-only on clusters_closed_at_idx: read no column it lacks.
+                diesel::sql_query(
+                    "SELECT id, first_seen_at FROM clusters \
+                      WHERE closed_at > $1 AND first_seen_at <= $1 \
+                     UNION ALL \
+                     SELECT id, first_seen_at FROM clusters \
+                      WHERE closed_at IS NULL AND first_seen_at <= $1",
+                )
+                .bind::<Timestamptz, _>(at)
+                .load(conn)
+                .await
+            })
             .await?;
-            load_chunks_at(conn, at, seen).await
-        })
-        .await
+        // Clusters created together have their chunks close on disk.
+        seen.sort_unstable_by_key(|row| row.id);
+
+        let total = seen.len();
+        let pool = self.pool.clone();
+        let batches = stream::iter(seen).chunks(ACTIVE_AT_CLUSTERS_BATCH_SIZE);
+        let clusters = batches.then(move |batch| {
+            let pool = pool.clone();
+            async move {
+                query(
+                    &pool,
+                    REPO_LABEL,
+                    "find_active_at_batch",
+                    async move |conn| load_chunks_at(conn, at, batch).await,
+                )
+                .await
+            }
+        });
+        Ok((total, clusters))
     }
 
     /// Cluster `id` as `find_active_at` would return it, or `None` when it was

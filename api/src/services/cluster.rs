@@ -1,14 +1,15 @@
 use crate::db::models::{Cluster, ClusterStatus, NewCluster, Transaction};
+use crate::db::repositories::RepoResult;
 use crate::db::{
     ClusterClosedAt, ClusterMembershipRepository, ClusterRepository, ClusterVersionUpdate,
     FlushOutcome, TransactionRepository,
 };
 use crate::error::ApiError;
 use crate::services::cluster_delta::ClusterDeltaService;
-use futures::Stream;
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use observer::error::ObserverError;
 use observer::retrievers::{ClusterRetriever, ClusterRpcRetriever};
-use shared::events::{ClusterDeltaEvent, ClusterRef};
+use shared::events::{ClusterDeltaEvent, ClusterRef, ClusterSnapshotEvent};
 use shared::metrics::{record_duration, timed_async_with};
 use shared::models::{ClusterChunk, GetMempoolClusterModel};
 use shared::snapshot::{ActiveCluster, MempoolLedger, TxTimes};
@@ -84,13 +85,25 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         self.cluster_delta_service.get_current_snapshot()
     }
 
-    pub async fn snapshot_at(&self, at: OffsetDateTime) -> Result<Vec<ClusterRef>, ApiError> {
+    pub fn snapshot_at(
+        &self,
+        at: OffsetDateTime,
+    ) -> Result<impl Stream<Item = RepoResult<ClusterSnapshotEvent>> + use<CR>, ApiError> {
         reject_future(at)?;
-        let clusters = self.cluster_repository.find_active_at(at).await?;
-        Ok(clusters
-            .iter()
-            .map(ActiveCluster::ref_without_txids)
-            .collect())
+        let repository = self.cluster_repository.clone();
+        let events = stream::once(async move { repository.find_active_at(at).await })
+            .map_ok(|(total, batches)| {
+                let clusters = batches.map_ok(|batch| {
+                    ClusterSnapshotEvent::Clusters(
+                        batch.iter().map(ActiveCluster::ref_without_txids).collect(),
+                    )
+                });
+                stream::iter([Ok(ClusterSnapshotEvent::Total(total))])
+                    .chain(clusters)
+                    .chain(stream::iter([Ok(ClusterSnapshotEvent::Done)]))
+            })
+            .try_flatten();
+        Ok(events)
     }
 
     pub async fn cluster_at(&self, id: i64, at: OffsetDateTime) -> Result<ClusterRef, ApiError> {
