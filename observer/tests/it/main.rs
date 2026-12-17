@@ -5,7 +5,7 @@ mod getmempoolfeeratediagram;
 mod getmempoolinfo;
 mod getrawmempoolverbose;
 mod getrawtransaction;
-mod mempool_delta;
+mod mempool;
 mod metrics;
 mod rpc_batch;
 mod rpc_connections;

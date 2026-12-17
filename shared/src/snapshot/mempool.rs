@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn assert_present_then_submit_authoritative_does_not_double_the_add() {
         // Reproduces the production bug at the ledger level: the cluster sync
-        // (assert_present) and the delta watcher's getrawmempool diff
+        // (assert_present) and the bootstrap snapshot
         // (submit_authoritative) both learn about the same txid, and it must
         // still produce exactly one add_mempool transition.
         let ledger = MempoolLedger::default();

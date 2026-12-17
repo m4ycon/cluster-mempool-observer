@@ -22,19 +22,19 @@ pub(crate) const WATCHER_POLL_ERRORS_TOTAL: &str = "watcher_poll_errors_total";
 pub(crate) const WATCHER_POLL_OVERRUNS_TOTAL: &str = "watcher_poll_overruns_total";
 
 /// Messages taken off the ZMQ stream, including ones that fail to decode.
-const ZMQ_MESSAGES_TOTAL: &str = "zmq_messages_total";
+pub(crate) const ZMQ_MESSAGES_TOTAL: &str = "zmq_messages_total";
 
-/// Time to turn one ZMQ message into a published event.
-const ZMQ_MESSAGE_HANDLE_SECONDS: &str = "zmq_message_handle_seconds";
+/// Time to turn one ZMQ message into an event.
+pub(crate) const ZMQ_MESSAGE_HANDLE_SECONDS: &str = "zmq_message_handle_seconds";
 
 /// Messages dropped, split by where they were lost: `decode` on the wire,
 /// `handle` when the payload was not what the watcher expects.
-const ZMQ_ERRORS_TOTAL: &str = "zmq_errors_total";
+pub(crate) const ZMQ_ERRORS_TOTAL: &str = "zmq_errors_total";
 
 /// Times the socket dropped, the stream ended, or the subscription could not be
 /// established. A climbing count means the node connection is flapping, which no
 /// latency metric would show.
-const ZMQ_RECONNECTS_TOTAL: &str = "zmq_reconnects_total";
+pub(crate) const ZMQ_RECONNECTS_TOTAL: &str = "zmq_reconnects_total";
 
 pub trait Watcher: Send {
     type Event: Debug + Serialize + Send + Sync;
@@ -112,6 +112,8 @@ pub trait WatcherRPC: Watcher {
     }
 }
 
+pub(crate) const ZMQ_WATCHER_TRY_RECONNECT_AFTER: Duration = Duration::from_secs(5);
+
 pub trait WatcherZMQ: Watcher {
     fn get_stream(
         &self,
@@ -185,8 +187,6 @@ pub trait WatcherZMQ: Watcher {
     where
         Self: Sized + Sync + 'static,
     {
-        const TRY_RECONNECT_AFTER: Duration = Duration::from_secs(5);
-
         async move {
             let subject = self.get_publish_subject();
             loop {
@@ -196,7 +196,7 @@ pub trait WatcherZMQ: Watcher {
                         metrics::counter!(ZMQ_RECONNECTS_TOTAL, "subject" => subject.as_str())
                             .increment(1);
                         tracing::error!("block watcher: zmq blocks subscribe failed: {e}");
-                        sleep(TRY_RECONNECT_AFTER).await;
+                        sleep(ZMQ_WATCHER_TRY_RECONNECT_AFTER).await;
                         continue;
                     }
                 };
@@ -222,7 +222,7 @@ pub trait WatcherZMQ: Watcher {
 
                 metrics::counter!(ZMQ_RECONNECTS_TOTAL, "subject" => subject.as_str()).increment(1);
                 tracing::warn!("block watcher: zmq stream ended, reconnecting");
-                sleep(TRY_RECONNECT_AFTER).await;
+                sleep(ZMQ_WATCHER_TRY_RECONNECT_AFTER).await;
             }
         }
     }

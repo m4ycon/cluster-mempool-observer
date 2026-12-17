@@ -5,7 +5,7 @@ use std::fmt::Display;
 use time::OffsetDateTime;
 use ts_rs::TS;
 
-/// A delta of the get_raw_mempool between two consecutive polls
+/// Txids that entered and left the mempool in one flush of the ledger
 #[derive(Serialize, Deserialize, TS)]
 #[ts(export, export_to = TS_EXPORT_DIR)]
 pub struct MempoolDeltaEvent {
