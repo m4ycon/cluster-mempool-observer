@@ -246,9 +246,10 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
 
             let cluster = match self.cluster_retriever.get_mempool_cluster(&txid).await {
                 Ok(cluster) => cluster,
+                // Not a removal to journal: this answer cannot tell a mined tx
+                // from an evicted one, and it can come before the block's own
+                // notification. The mempool stream and the block do say which.
                 Err(ObserverError::TxNotFoundInMempool(_)) => {
-                    self.mempool_ledger
-                        .assert_absent(std::slice::from_ref(&txid));
                     out_of_mempool.insert(txid);
                     continue;
                 }
@@ -259,8 +260,6 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             };
             let txids: Vec<String> = cluster.txids().cloned().collect();
             if txids.is_empty() {
-                self.mempool_ledger
-                    .assert_absent(std::slice::from_ref(&txid));
                 out_of_mempool.insert(txid);
                 continue;
             }

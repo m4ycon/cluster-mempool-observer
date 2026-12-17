@@ -264,6 +264,23 @@ async fn a_member_only_ever_seen_through_a_cluster_poll_can_still_leave_the_memp
     }
 }
 
+/// #7: the node answers "not in mempool" for a tx it just mined before it
+/// announces the block, so journaling a removal here would label it evicted.
+#[tokio::test]
+async fn a_tx_the_cluster_poll_no_longer_finds_is_not_removed_by_it() {
+    let pool = isolated_pool().await;
+    let deps = deps(pool).with_cluster_retriever(MockClusterRetriever::strict(vec![]));
+    deps.mempool_ledger
+        .seed(HashSet::from(["mined".to_string()]));
+
+    deps.cluster_service()
+        .sync_clusters_for(&["mined".into()], &[])
+        .await;
+
+    assert!(deps.mempool_ledger.contains("mined"));
+    assert_eq!(deps.mempool_ledger.pending_len(), 0);
+}
+
 #[tokio::test]
 async fn a_cluster_whose_members_are_evicted_across_two_flushes_still_closes() {
     let pool = isolated_pool().await;
@@ -284,9 +301,9 @@ async fn a_cluster_whose_members_are_evicted_across_two_flushes_still_closes() {
         .expect("query")
         .expect("cluster exists");
 
-    // the node has already dropped a as well, but getrawmempool lags behind it:
-    // only b, c, d are evicted by this flush, and the survivor lookup for a is
-    // what queues a's Remove, so a is evicted by the next flush on its own
+    // the node has already dropped a as well, but that has not reached the ledger:
+    // only b, c, d are evicted by this flush, so a is evicted by the next one on
+    // its own
     retriever.set_clusters(vec![]);
     deps.mempool_ledger
         .submit_authoritative(HashSet::from(["a".to_string()]));
@@ -349,8 +366,8 @@ async fn a_cluster_with_one_member_evicted_and_the_other_mined_confirms_as_the_m
         .expect("query")
         .expect("cluster exists");
 
-    // x was mined, so the node no longer knows it, but getrawmempool still
-    // reports it until the next poll
+    // x was mined, so the node no longer knows it, but the block has not been
+    // applied yet
     retriever.set_clusters(vec![]);
     deps.mempool_ledger
         .submit_authoritative(HashSet::from(["x".to_string()]));
