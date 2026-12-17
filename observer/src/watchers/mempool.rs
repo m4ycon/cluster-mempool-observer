@@ -3,8 +3,8 @@ use crate::error::ObserverError;
 use crate::retrievers::{MempoolRetriever, MempoolRpcRetriever};
 use crate::watchers::mempool_tracker::{MempoolTracker, MergeOutcome};
 use crate::watchers::watcher_trait::{
-    ZMQ_WATCHER_TRY_RECONNECT_AFTER, WATCHER_POLL_ERRORS_TOTAL, WATCHER_POLL_SECONDS, ZMQ_ERRORS_TOTAL,
-    ZMQ_MESSAGE_HANDLE_SECONDS, ZMQ_MESSAGES_TOTAL, ZMQ_RECONNECTS_TOTAL,
+    WATCHER_POLL_ERRORS_TOTAL, WATCHER_POLL_SECONDS, ZMQ_ERRORS_TOTAL, ZMQ_MESSAGE_HANDLE_SECONDS,
+    ZMQ_MESSAGES_TOTAL, ZMQ_RECONNECTS_TOTAL, ZMQ_WATCHER_TRY_RECONNECT_AFTER,
 };
 use bitcoincore_zmq::subscribe_async_monitor_stream::MessageStream;
 use bitcoincore_zmq::{Message, SocketEvent, SocketMessage};
@@ -22,11 +22,12 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 const STREAM_SUBJECT: &str = "zmq.sequence";
 
 /// Times the stream's message count jumped, each one at least one lost message.
-const MEMPOOL_STREAM_GAPS_TOTAL: &str = "mempool_stream_gaps_total";
+pub const MEMPOOL_STREAM_GAPS_TOTAL: &str = "mempool_stream_gaps_total";
 
 /// Txids a snapshot had to add or remove because the stream never did. Leaves out
 /// what changed before the subscription.
-const MEMPOOL_BACKFILL_REPAIRED_TOTAL: &str = "mempool_backfill_repaired_total";
+pub const MEMPOOL_BACKFILL_REPAIRED_TOTAL: &str = "mempool_backfill_repaired_total";
+pub const MEMPOOL_BACKFILL_DIRECTIONS: [&str; 2] = ["added", "removed"];
 
 type FetchResult = Result<GetRawMempoolSequenceModel, ObserverError>;
 

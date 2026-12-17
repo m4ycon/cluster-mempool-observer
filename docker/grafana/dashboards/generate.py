@@ -874,7 +874,7 @@ clusters.graph(
 observer = Dashboard(
     "mempool-observer-ingest",
     "Ingest",
-    "Everything that talks to Bitcoin Core: RPC calls, the polling watcher, and the ZMQ block stream.",
+    "Everything that talks to Bitcoin Core: RPC calls, the polling watchers, and the ZMQ block and mempool streams.",
     "ingest",
 )
 observer.table(
@@ -891,7 +891,7 @@ observer.table(
     f"ZMQ handling -- budget {FAST * 1000:.0f}ms",
     [("zmq_message_handle_seconds", "zmq handle", "subject")],
     slow=FAST,
-    description="Decoding a block hash and publishing it. No network round trip, so it belongs to the fast tier rather than with the RPC calls it used to share a threshold with.",
+    description="Decoding a block hash and publishing it, or a mempool event and handing it to the ledger. No network round trip, so it belongs to the fast tier rather than with the RPC calls it used to share a threshold with.",
     h=6,
 )
 observer.row("RPC")
@@ -1265,6 +1265,19 @@ integrity.graph(
     "#15 Flushes preempted by a block, per hour",
     [("sum(increase(mempool_flush_preempted_total[1h]))", "preempted")],
     x=12,
+)
+integrity.graph(
+    "#22 Mempool events the stream missed, per 10m",
+    [
+        (
+            "sum by (direction) (increase(mempool_backfill_repaired_total[10m]))",
+            "{{direction}} by a snapshot",
+        ),
+        ("sum(increase(mempool_stream_gaps_total[10m]))", "gaps in the stream"),
+    ],
+    description="Txs a getrawmempool snapshot had to add or remove because ZMQ never said so. A few are noise. Around 3,800 txs arrive in 10 minutes, so over 1,000 added means the stream is dead or dying, and it alerts. With no gaps beside it, the node stopped publishing: Core drops a ZMQ publisher for good after one failed send, with the socket still up, and only a node restart brings it back.",
+    x=0,
+    w=24,
 )
 
 integrity.row("Context -- neither a failure nor a fix")

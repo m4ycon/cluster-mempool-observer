@@ -1142,6 +1142,69 @@
     },
     {
       "id": 23,
+      "type": "timeseries",
+      "title": "#22 Mempool events the stream missed, per 10m",
+      "description": "Txs a getrawmempool snapshot had to add or remove because ZMQ never said so. A few are noise. Around 3,800 txs arrive in 10 minutes, so over 1,000 added means the stream is dead or dying, and it alerts. With no gaps beside it, the node stopped publishing: Core drops a ZMQ publisher for good after one failed send, with the socket still up, and only a node restart brings it back.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (direction) (increase(mempool_backfill_repaired_total[10m]))",
+          "legendFormat": "{{direction}} by a snapshot"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(increase(mempool_stream_gaps_total[10m]))",
+          "legendFormat": "gaps in the stream"
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      }
+    },
+    {
+      "id": 24,
       "type": "row",
       "title": "Context -- neither a failure nor a fix",
       "collapsed": false,
@@ -1150,11 +1213,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 50
       }
     },
     {
-      "id": 24,
+      "id": 25,
       "type": "timeseries",
       "title": "Node failures, per 5m",
       "description": "The node not answering. Expected while it restarts; the watchers poll every few seconds whether or not a block arrives, so their failures are the node-down signal, alerting after 10 minutes without a break. Catch-up only asks the node when a block arrives.",
@@ -1213,11 +1276,11 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 43
+        "y": 51
       }
     },
     {
-      "id": 25,
+      "id": 26,
       "type": "timeseries",
       "title": "Blocks that waited on a tick, per hour",
       "description": "Blocks whose gate waited on an in-flight tick. A long wait eats into the 300s ceiling, which also has to cover the block's own apply.",
@@ -1276,7 +1339,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 43
+        "y": 51
       }
     }
   ]

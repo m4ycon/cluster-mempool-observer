@@ -195,4 +195,35 @@ groups:
             Nothing is being observed while this lasts: no mempool deltas, no
             blocks.
           __dashboardUid__: mempool-integrity
-          __panelId__: "24"
+          __panelId__: "25"
+
+      - uid: integrity-mempool-stream-dead
+        title: Mempool stream is missing txs
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: sum(increase(mempool_backfill_repaired_total{direction="added"}[10m]))
+              instant: true
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [1000] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: 'Snapshots had to add {{ $values.A.Value }} txs in 10 minutes that ZMQ never announced.'
+          description: >-
+            The mempool is now followed by the snapshots alone, a minute behind.
+            Core stops publishing for good after one failed send; if the api log
+            shows no reconnect, restart the node.
+          __dashboardUid__: mempool-integrity
+          __panelId__: "23"

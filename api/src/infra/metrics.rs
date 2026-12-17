@@ -7,6 +7,9 @@ use crate::services::cluster::{CLUSTER_CONFIRM_MINED_ERRORS_TOTAL, CONFIRM_MINED
 use axum::{Router, routing::get};
 use axum_prometheus::{EndpointLabel, PrometheusMetricLayer, PrometheusMetricLayerBuilder};
 use metrics_exporter_prometheus::PrometheusHandle;
+use observer::watchers::mempool::{
+    MEMPOOL_BACKFILL_DIRECTIONS, MEMPOOL_BACKFILL_REPAIRED_TOTAL, MEMPOOL_STREAM_GAPS_TOTAL,
+};
 use shared::metrics::{MetricsConfig, init_metrics};
 use shared::pubsub::PubSub;
 use std::path::PathBuf;
@@ -118,7 +121,7 @@ pub async fn serve(cfg: &MetricsConfig) {
     });
 }
 
-/// Publishes, at zero, every counter a Grafana alert watches.
+/// Publishes, at zero, every counter a Grafana alert or its panel reads.
 ///
 /// The alerts fire on `increase()`, which cannot see a counter's first
 /// increment when the series did not exist before it: absent-then-1 reads as
@@ -134,6 +137,10 @@ pub fn publish_alerted_counters() {
         metrics::counter!(CLUSTER_CONFIRM_MINED_ERRORS_TOTAL, "stage" => stage).increment(0);
     }
     metrics::counter!(BLOCK_GATE_EXPIRED_TOTAL).increment(0);
+    for direction in MEMPOOL_BACKFILL_DIRECTIONS {
+        metrics::counter!(MEMPOOL_BACKFILL_REPAIRED_TOTAL, "direction" => direction).increment(0);
+    }
+    metrics::counter!(MEMPOOL_STREAM_GAPS_TOTAL).increment(0);
 }
 
 /// Nothing drains the recorder on its own once the crate's built-in exporter

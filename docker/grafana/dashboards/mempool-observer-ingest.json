@@ -1,7 +1,7 @@
 {
   "uid": "mempool-observer-ingest",
   "title": "Ingest",
-  "description": "Everything that talks to Bitcoin Core: RPC calls, the polling watcher, and the ZMQ block stream.",
+  "description": "Everything that talks to Bitcoin Core: RPC calls, the polling watchers, and the ZMQ block and mempool streams.",
   "tags": [
     "mempool-observer",
     "ingest"
@@ -227,7 +227,7 @@
       "id": 3,
       "type": "table",
       "title": "ZMQ handling -- budget 50ms",
-      "description": "Decoding a block hash and publishing it. No network round trip, so it belongs to the fast tier rather than with the RPC calls it used to share a threshold with.",
+      "description": "Decoding a block hash and publishing it, or a mempool event and handing it to the ledger. No network round trip, so it belongs to the fast tier rather than with the RPC calls it used to share a threshold with.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

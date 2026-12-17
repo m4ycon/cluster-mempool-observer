@@ -35,6 +35,9 @@ fn every_alerted_counter_is_published_at_zero() {
         r#"cluster_confirm_mined_errors_total{stage="trim"} 0"#,
         r#"cluster_confirm_mined_errors_total{stage="confirm"} 0"#,
         "block_gate_expired_total 0",
+        r#"mempool_backfill_repaired_total{direction="added"} 0"#,
+        r#"mempool_backfill_repaired_total{direction="removed"} 0"#,
+        "mempool_stream_gaps_total 0",
     ] {
         assert_series(&rendered, series);
     }
