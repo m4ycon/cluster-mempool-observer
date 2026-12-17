@@ -88,7 +88,7 @@ docker compose down
 | API | http://localhost:3333 |
 | Metrics (`/metrics`) | http://localhost:3334 |
 | Prometheus / Grafana (`METRICS_ENABLED`) | http://localhost:9090 / http://localhost:3031 |
-| Node RPC / ZMQ hashblock (`NODE_ENABLED`) | `localhost:8332` / `localhost:28333` |
+| Node RPC / ZMQ hashblock / ZMQ sequence (`NODE_ENABLED`) | `localhost:8332` / `localhost:28333` / `localhost:28336` |
 | Postgres | `localhost:5433` |
 
 ### State lives in `data/`
@@ -115,7 +115,7 @@ Everything comes from the repo-root `.env`. Container-internal ports are fixed c
 | `API_PORT`, `METRICS_PORT` | api and its metrics listener |
 | `WEB_PORT` | nginx, and the vite dev server |
 | `PROMETHEUS_PORT`, `GRAFANA_PORT` | observability |
-| `NODE_RPC_PORT`, `NODE_ZMQ_PORT` | node RPC and its hashblock stream |
+| `NODE_RPC_PORT`, `NODE_ZMQ_PORT`, `NODE_ZMQ_SEQUENCE_PORT` | node RPC, and its hashblock and sequence streams |
 | `NODE_PRUNE_MB` | node's on-disk block budget |
 | `DB_EXTERNAL_PORT`, `DB_RO_USER`, `DB_RO_PASSWORD` | external read-only access to the db, prod only -- see [External database access](#external-database-access) |
 | `COMPOSE_PROFILES` | which optional containers start -- see below |
@@ -137,9 +137,10 @@ Enabling the node does not repoint the api automatically -- compose cannot branc
 ```
 RPC_HOST=node:8332
 ZMQ_BLOCKS_ENDPOINT=tcp://node:28333
+ZMQ_SEQUENCE_ENDPOINT=tcp://node:28336
 ```
 
-With the node off (the default) the api talks to a Bitcoin Core on your host. `RPC_HOST` and `ZMQ_BLOCKS_ENDPOINT` must then be an **IPv4 address a container can route to** -- the host gateway (`172.x.x.x`), not `127.0.0.1`.
+With the node off (the default) the api talks to a Bitcoin Core on your host. `RPC_HOST`, `ZMQ_BLOCKS_ENDPOINT` and `ZMQ_SEQUENCE_ENDPOINT` must then be an **IPv4 address a container can route to** -- the host gateway (`172.x.x.x`), not `127.0.0.1`.
 
 The node container is pruned mainnet (the official `bitcoin/bitcoin` image, version pinned in `compose.yml`), it has rpc and zmq enabled.
 

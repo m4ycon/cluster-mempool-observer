@@ -116,6 +116,7 @@ mod api_from_env_tests {
             "RPC_USER",
             "RPC_PASS",
             "ZMQ_BLOCKS_ENDPOINT",
+            "ZMQ_SEQUENCE_ENDPOINT",
             "GAUGE_INTERVAL_SECS",
         ] {
             unsafe { std::env::remove_var(k) };
@@ -130,6 +131,7 @@ mod api_from_env_tests {
             std::env::set_var("RPC_USER", "u");
             std::env::set_var("RPC_PASS", "p");
             std::env::set_var("ZMQ_BLOCKS_ENDPOINT", "tcp://127.0.0.1:28332");
+            std::env::set_var("ZMQ_SEQUENCE_ENDPOINT", "tcp://127.0.0.1:28336");
             std::env::set_var("LOG_LEVEL", "warn");
             std::env::set_var("LOG_TO_FILE", "false");
             std::env::set_var("LOG_DIR", "/var/log/api");
@@ -172,6 +174,7 @@ mod api_from_env_tests {
             "RPC_USER",
             "RPC_PASS",
             "ZMQ_BLOCKS_ENDPOINT",
+            "ZMQ_SEQUENCE_ENDPOINT",
         ] {
             unsafe { std::env::remove_var(k) };
         }
@@ -181,6 +184,7 @@ mod api_from_env_tests {
             std::env::set_var("RPC_USER", "u");
             std::env::set_var("RPC_PASS", "p");
             std::env::set_var("ZMQ_BLOCKS_ENDPOINT", "tcp://127.0.0.1:28332");
+            std::env::set_var("ZMQ_SEQUENCE_ENDPOINT", "tcp://127.0.0.1:28336");
             std::env::set_var("LOG_LEVEL", "warn");
             std::env::set_var("LOG_TO_FILE", "false");
             std::env::set_var("LOG_DIR", "/var/log/api");

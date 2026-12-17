@@ -7,14 +7,14 @@ use shared::events::BlockConnectedEvent;
 use shared::snapshot::{FeerateDiagramSnapshot, MempoolLedger};
 use shared::subjects::Subject;
 use std::time::Duration;
-use testkit::config::get_config_with_zmq_blocks;
-use testkit::node::setup_node_with_zmq_hashblock;
+use testkit::config::get_config_with_zmq;
+use testkit::node::setup_node_with_zmq;
 
 #[tokio::test]
 async fn block_watcher_should_publish_to_bus() {
     // scenario
-    let (node, _rpc, zmq_endpoint) = setup_node_with_zmq_hashblock();
-    let config = get_config_with_zmq_blocks(&node, zmq_endpoint);
+    let (node, zmq) = setup_node_with_zmq();
+    let config = get_config_with_zmq(&node, zmq);
     let clients = Clients::new(&config).expect("init node clients");
 
     // the bus has no replay, so subscribe before the watcher starts publishing

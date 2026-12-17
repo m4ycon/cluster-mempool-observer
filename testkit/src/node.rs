@@ -3,7 +3,7 @@ pub use bitcoind::BitcoinD;
 use bitcoind::Conf;
 use corepc_client::bitcoin::{Address, Amount, Txid};
 use observer::clients::rpc_client::RpcClient;
-use observer::infra::config::RpcConfig;
+use observer::infra::config::{RpcConfig, ZmqConfig};
 use std::net::{SocketAddr, TcpListener};
 
 fn start_node(conf: &Conf) -> BitcoinD {
@@ -31,15 +31,16 @@ pub fn setup_node_and_rpc_client() -> (BitcoinD, RpcClient) {
     (node, rpc)
 }
 
-pub fn setup_node_with_zmq_hashblock() -> (BitcoinD, RpcClient, String) {
-    let port = find_free_port();
-    let hashblock_arg = format!("-zmqpubhashblock=tcp://0.0.0.0:{port}");
-
-    let node = setup_node_with_args(&[&hashblock_arg]);
-
-    let rpc = setup_rpc_client(&node);
-    let endpoint = format!("tcp://127.0.0.1:{port}");
-    (node, rpc, endpoint)
+pub fn setup_node_with_zmq() -> (BitcoinD, ZmqConfig) {
+    let zmq = ZmqConfig {
+        blocks_endpoint: format!("tcp://127.0.0.1:{}", find_free_port()),
+        sequence_endpoint: format!("tcp://127.0.0.1:{}", find_free_port()),
+    };
+    let node = setup_node_with_args(&[
+        &format!("-zmqpubhashblock={}", zmq.blocks_endpoint),
+        &format!("-zmqpubsequence={}", zmq.sequence_endpoint),
+    ]);
+    (node, zmq)
 }
 
 pub fn rpc_config(node: &BitcoinD) -> RpcConfig {

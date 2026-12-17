@@ -7,10 +7,10 @@ use api::infra::config::ApiConfig;
 use api::infra::deps::Deps;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
-use observer::infra::config::{Config as ObserverConfig, ZmqConfig};
+use observer::infra::config::Config as ObserverConfig;
 use std::collections::HashSet;
 use std::slice;
-use testkit::config::INERT_ZMQ_ENDPOINT;
+use testkit::config::inert_zmq_config;
 use testkit::deps::clients_for_node;
 use testkit::fixtures::{MempoolDeltaFixture, NewBlockFixture, TX_WEIGHT, TxFixture};
 use testkit::metrics::{assert_series, capture};
@@ -32,9 +32,7 @@ async fn run_bootstrap_with_deps(node: &BitcoinD, pool: DbPool) -> Deps {
     let cfg = ApiConfig {
         observer: ObserverConfig {
             rpc: rpc_config(node),
-            zmq: ZmqConfig {
-                blocks_endpoint: INERT_ZMQ_ENDPOINT.into(),
-            },
+            zmq: inert_zmq_config(),
             ..Default::default()
         },
         ..Default::default()

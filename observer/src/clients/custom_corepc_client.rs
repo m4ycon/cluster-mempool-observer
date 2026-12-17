@@ -133,5 +133,5 @@ corepc_client::impl_client_v17__get_mempool_entry!();
 corepc_client::impl_client_v31__get_mempool_feerate_diagram!();
 corepc_client::impl_client_v17__get_mempool_info!();
 corepc_client::impl_client_v17__get_network_info!();
-corepc_client::impl_client_v17__get_raw_mempool!();
+corepc_client::impl_client_v21__get_raw_mempool!();
 corepc_client::impl_client_v17__get_raw_transaction!();

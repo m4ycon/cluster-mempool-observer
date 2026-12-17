@@ -1,7 +1,6 @@
 use crate::clients::rpc_client::RpcClient;
 use crate::error::ObserverError;
-use shared::models::{GetMempoolInfoModel, GetRawMempoolVerboseModel};
-use std::collections::HashSet;
+use shared::models::{GetMempoolInfoModel, GetRawMempoolSequenceModel, GetRawMempoolVerboseModel};
 use std::future::Future;
 
 /// On-demand mempool retrievals.
@@ -11,10 +10,10 @@ pub trait MempoolRetriever: Clone + Send + Sync {
         &self,
     ) -> impl Future<Output = Result<GetRawMempoolVerboseModel, ObserverError>> + Send;
 
-    /// Fetches the full mempool via `getrawmempool`.
-    fn get_mempool_txids(
+    /// Fetches the mempool's txids via `getrawmempool` with mempool_sequence set to true.
+    fn get_raw_mempool_sequence(
         &self,
-    ) -> impl Future<Output = Result<HashSet<String>, ObserverError>> + Send;
+    ) -> impl Future<Output = Result<GetRawMempoolSequenceModel, ObserverError>> + Send;
 
     /// Mempool state via `getmempoolinfo`.
     fn get_mempool_info(
@@ -47,15 +46,16 @@ impl MempoolRetriever for MempoolRpcRetriever {
         Ok(GetRawMempoolVerboseModel::from(&response))
     }
 
-    async fn get_mempool_txids(&self) -> Result<HashSet<String>, ObserverError> {
+    async fn get_raw_mempool_sequence(&self) -> Result<GetRawMempoolSequenceModel, ObserverError> {
         let response = self
             .rpc
-            .call("getrawmempool", |client| client.get_raw_mempool())
-            .await?
-            .into_model()
-            .map_err(|e| ObserverError::FailedToFetch(e.to_string()))?;
+            .call("getrawmempool", |client| client.get_raw_mempool_sequence())
+            .await?;
 
-        Ok(response.0.iter().map(|txid| txid.to_string()).collect())
+        Ok(GetRawMempoolSequenceModel {
+            txids: response.txids.into_iter().collect(),
+            mempool_sequence: response.mempool_sequence,
+        })
     }
 
     async fn get_mempool_info(&self) -> Result<GetMempoolInfoModel, ObserverError> {

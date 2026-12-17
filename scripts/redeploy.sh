@@ -26,7 +26,7 @@ readonly REQUIRED_NON_EMPTY=(
   PUBLIC_DOMAIN
   DB_USER DB_PASSWORD DB_NAME
   RPC_HOST RPC_USER RPC_PASS
-  ZMQ_BLOCKS_ENDPOINT
+  ZMQ_BLOCKS_ENDPOINT ZMQ_SEQUENCE_ENDPOINT
 )
 
 db_external=false
@@ -114,6 +114,8 @@ check_env() {
       || die "NODE_ENABLED=true but RPC_HOST=$(env_value RPC_HOST); it should be node:8332."
     [[ $(env_value ZMQ_BLOCKS_ENDPOINT) == tcp://node:* ]] \
       || die "NODE_ENABLED=true but ZMQ_BLOCKS_ENDPOINT=$(env_value ZMQ_BLOCKS_ENDPOINT); it should be tcp://node:28333."
+    [[ $(env_value ZMQ_SEQUENCE_ENDPOINT) == tcp://node:* ]] \
+      || die "NODE_ENABLED=true but ZMQ_SEQUENCE_ENDPOINT=$(env_value ZMQ_SEQUENCE_ENDPOINT); it should be tcp://node:28336."
   fi
 }
 

@@ -6,6 +6,7 @@ use corepc_client::types::v31::{
     GetMempoolFeerateDiagramError, GetRawTransactionVerbose, RawTransactionInput,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use time::OffsetDateTime;
 
 /// BIP141 vsize, which is what the api serves wherever storage holds weight.
@@ -283,6 +284,16 @@ pub struct GetBlockchainInfoModel {
     pub verification_progress: f64,
     /// Whether the node is still in initial block download.
     pub initial_block_download: bool,
+}
+
+/// The mempool's txids from `getrawmempool`, placed among the events of ZMQ's
+/// `sequence` topic.
+#[derive(Debug, Clone)]
+pub struct GetRawMempoolSequenceModel {
+    pub txids: HashSet<String>,
+    /// The number the node will give its next mempool event: every event below it
+    /// is already reflected in `txids`.
+    pub mempool_sequence: u64,
 }
 
 /// Mempool state from `getmempoolinfo`, limited to what startup readiness needs.

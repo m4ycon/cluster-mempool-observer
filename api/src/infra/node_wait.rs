@@ -62,8 +62,10 @@ pub async fn wait_until_ready<C: ChainRetriever, M: MempoolRetriever, H: NodeHea
 mod tests {
     use super::*;
     use observer::error::ObserverError;
-    use shared::models::{GetBlockchainInfoModel, GetMempoolInfoModel, GetRawMempoolVerboseModel};
-    use std::collections::HashSet;
+    use shared::models::{
+        GetBlockchainInfoModel, GetMempoolInfoModel, GetRawMempoolSequenceModel,
+        GetRawMempoolVerboseModel,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -115,7 +117,9 @@ mod tests {
             unimplemented!("startup readiness only asks getmempoolinfo")
         }
 
-        async fn get_mempool_txids(&self) -> Result<HashSet<String>, ObserverError> {
+        async fn get_raw_mempool_sequence(
+            &self,
+        ) -> Result<GetRawMempoolSequenceModel, ObserverError> {
             unimplemented!("startup readiness only asks getmempoolinfo")
         }
 
@@ -192,7 +196,9 @@ mod tests {
                 unimplemented!("startup readiness only asks getmempoolinfo")
             }
 
-            async fn get_mempool_txids(&self) -> Result<HashSet<String>, ObserverError> {
+            async fn get_raw_mempool_sequence(
+                &self,
+            ) -> Result<GetRawMempoolSequenceModel, ObserverError> {
                 unimplemented!("startup readiness only asks getmempoolinfo")
             }
 

@@ -86,9 +86,10 @@ services:
         condition: service_completed_successfully
     ports:
       - "${HOST_BIND_IP:-127.0.0.1}:${NODE_RPC_PORT:-8332}:8332"
-      # hashblock only -- the one stream the app subscribes to. The other
-      # publishers below stay on the compose network.
+      # hashblock and sequence only -- the streams the app subscribes to. The
+      # other publishers below stay on the compose network.
       - "${HOST_BIND_IP:-127.0.0.1}:${NODE_ZMQ_PORT:-28333}:28333"
+      - "${HOST_BIND_IP:-127.0.0.1}:${NODE_ZMQ_SEQUENCE_PORT:-28336}:28336"
     command:
       - -chain=main
       - -printtoconsole

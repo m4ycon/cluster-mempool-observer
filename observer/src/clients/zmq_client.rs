@@ -11,35 +11,45 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct ZmqClient {
     blocks_endpoint: String,
+    sequence_endpoint: String,
 }
 
 impl ZmqClient {
     pub fn new(config: &ZmqConfig) -> Self {
         Self {
             blocks_endpoint: config.blocks_endpoint.clone(),
+            sequence_endpoint: config.sequence_endpoint.clone(),
         }
     }
 
     /// Subscribes to the `hashblock` stream and waits for the socket handshake.
     pub async fn blocks(&self) -> Result<MessageStream, ObserverError> {
-        let endpoint = self.blocks_endpoint.as_str();
-        tracing::info!("Subscribing to ZMQ blocks at {endpoint}");
+        subscribe("hashblock", &self.blocks_endpoint).await
+    }
 
-        match timeout(
-            HANDSHAKE_TIMEOUT,
-            subscribe_async_wait_handshake(&[endpoint]),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(e)) => Err(ObserverError::FailedToConnect(format!(
-                "zmq subscribe to {endpoint} failed: {e}"
-            ))),
-            Err(_) => Err(ObserverError::FailedToConnect(format!(
-                "no zmq handshake from {endpoint} within {HANDSHAKE_TIMEOUT:?} -- check the host \
-                 and port, and that bitcoind publishes hashblock there"
-            ))),
-        }
+    /// Subscribes to the `sequence` stream and waits for the socket handshake.
+    pub async fn sequence(&self) -> Result<MessageStream, ObserverError> {
+        subscribe("sequence", &self.sequence_endpoint).await
+    }
+}
+
+async fn subscribe(topic: &str, endpoint: &str) -> Result<MessageStream, ObserverError> {
+    tracing::info!("Subscribing to ZMQ {topic} at {endpoint}");
+
+    match timeout(
+        HANDSHAKE_TIMEOUT,
+        subscribe_async_wait_handshake(&[endpoint]),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(ObserverError::FailedToConnect(format!(
+            "zmq subscribe to {endpoint} failed: {e}"
+        ))),
+        Err(_) => Err(ObserverError::FailedToConnect(format!(
+            "no zmq handshake from {endpoint} within {HANDSHAKE_TIMEOUT:?} -- check the host \
+                 and port, and that bitcoind publishes {topic} there"
+        ))),
     }
 }
 
@@ -59,6 +69,7 @@ mod blocks_tests {
     fn client_for(endpoint: &str) -> ZmqClient {
         ZmqClient::new(&ZmqConfig {
             blocks_endpoint: endpoint.into(),
+            ..ZmqConfig::default()
         })
     }
 

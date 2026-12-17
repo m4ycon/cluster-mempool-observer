@@ -1,4 +1,4 @@
-use crate::config::{INERT_ZMQ_ENDPOINT, get_config_with_rpc_config};
+use crate::config::{get_config_with_rpc_config, inert_zmq_config};
 use crate::mocks::{MockBlockRetriever, MockClusterRetriever};
 use crate::postgres::{inert_pool, isolated_pool};
 use api::db::{DbPool, Repos};
@@ -9,7 +9,7 @@ use api::services::gauge_sample::GaugeSampleService;
 use bitcoind::BitcoinD;
 use observer::clients::Clients;
 use observer::clients::rpc_client::RpcClient;
-use observer::infra::config::{Config, RpcConfig, ZmqConfig};
+use observer::infra::config::{Config, RpcConfig};
 use shared::api::StartupPhase;
 use shared::models::{GetBlockModel, GetMempoolClusterModel};
 use shared::snapshot::ActiveCluster;
@@ -24,9 +24,7 @@ pub fn inert_config() -> Config {
             user: String::new(),
             pass: String::new(),
         },
-        zmq: ZmqConfig {
-            blocks_endpoint: INERT_ZMQ_ENDPOINT.into(),
-        },
+        zmq: inert_zmq_config(),
         ..Config::default()
     }
 }
