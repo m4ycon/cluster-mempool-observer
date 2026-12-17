@@ -261,6 +261,7 @@ async fn write_batch_survives_a_racing_hollow_insert() {
         .map(|t| JournalEntry {
             txid: t.clone(),
             direction: DeltaDirection::Add,
+            evicted: false,
             observed_at: OffsetDateTime::now_utc(),
         })
         .collect();

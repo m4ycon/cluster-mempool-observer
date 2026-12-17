@@ -239,6 +239,36 @@ async fn remove_reason_follows_confirmed_at_and_each_reason_closes_its_cluster()
     assert_eq!(evicted_cluster.status, ClusterStatus::Evicted);
 }
 
+/// #7: a replaced tx whose original a miner takes anyway left because of the
+/// replacement, whichever of the flush and the block lands first.
+#[tokio::test]
+async fn a_tx_the_node_evicted_stays_evicted_when_a_block_mines_it_before_the_flush() {
+    let pool = isolated_pool().await;
+    let deps = base_deps(pool.clone());
+    let reconciler = deps.mempool_reconciler();
+    deps.mempool_ledger
+        .assert_present(&["replaced".to_string()]);
+    reconciler.tick().await;
+
+    // ZMQ can ensure this was evicted and not confirmed, although it can be confirmed later
+    deps.mempool_ledger.assert_evicted("replaced");
+
+    let mut mined = NewTransaction::from(&RawTxFixture::new("replaced").build());
+    mined.confirmed_at = Some(fixed_time());
+    mined.confirmed_at_block = Some("blk".to_string());
+    deps.repos
+        .block
+        .insert_with_transactions(&NewBlockFixture::new("blk", 1).build(), &[mined])
+        .await
+        .expect("confirm tx");
+    reconciler.tick().await;
+
+    assert_eq!(
+        delta_reasons_in_order(&pool, "replaced").await,
+        vec![DeltaReason::AddMempool, DeltaReason::RemoveEvicted]
+    );
+}
+
 #[tokio::test]
 async fn add_then_remove_within_one_tick_is_written_in_that_order() {
     let pool = isolated_pool().await;
@@ -347,6 +377,7 @@ async fn a_failure_in_the_second_chunk_rolls_back_the_first_and_the_deltas() {
         .map(|i| JournalEntry {
             txid: format!("chunk-atomicity-{i}"),
             direction: DeltaDirection::Add,
+            evicted: false,
             observed_at: time::OffsetDateTime::now_utc(),
         })
         .collect();
@@ -444,6 +475,7 @@ async fn a_preempted_write_batch_leaves_nothing_behind_whichever_check_trips() {
     .map(|(txid, direction)| JournalEntry {
         txid: txid.to_string(),
         direction,
+        evicted: false,
         observed_at: fixed_time(),
     })
     .collect();
@@ -504,6 +536,7 @@ async fn a_new_tx_row_is_first_seen_when_its_first_add_was_observed() {
     let entry = |txid: &str, direction, secs| JournalEntry {
         txid: txid.to_string(),
         direction,
+        evicted: false,
         observed_at: fixed_time() + time::Duration::seconds(secs),
     };
 

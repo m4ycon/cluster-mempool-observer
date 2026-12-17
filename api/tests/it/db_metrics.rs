@@ -158,6 +158,7 @@ fn mempool_ledger_repository_labels_every_call_site() {
                 &[JournalEntry {
                     txid: "a".into(),
                     direction: DeltaDirection::Add,
+                    evicted: false,
                     observed_at: OffsetDateTime::now_utc(),
                 }],
                 &|| false,

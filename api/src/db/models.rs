@@ -152,7 +152,8 @@ pub enum DeltaReason {
     AddMempool,
     /// Tx that was in our mempool, confirmed in a mined block
     RemoveConfirmed,
-    /// Tx that was in our mempool, left without a known confirmation
+    /// Tx that was in our mempool, left without a block including it. Stays so
+    /// even if it is mined later.
     RemoveEvicted,
 }
 
@@ -167,6 +168,14 @@ impl DeltaReason {
         match self {
             DeltaReason::AddMempool => DeltaDirection::Add,
             DeltaReason::RemoveConfirmed | DeltaReason::RemoveEvicted => DeltaDirection::Remove,
+        }
+    }
+
+    pub fn of_removal(evicted: bool, mined: bool) -> Self {
+        if mined && !evicted {
+            DeltaReason::RemoveConfirmed
+        } else {
+            DeltaReason::RemoveEvicted
         }
     }
 

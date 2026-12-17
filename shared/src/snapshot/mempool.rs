@@ -10,7 +10,28 @@ const JOURNAL_CAP: usize = 250_000;
 pub struct JournalEntry {
     pub txid: String,
     pub direction: DeltaDirection,
+    /// The node removed the tx without a block including it. Left false when
+    /// the source only knows the txid is gone.
+    pub evicted: bool,
     pub observed_at: OffsetDateTime,
+}
+
+impl JournalEntry {
+    fn new(txid: String, direction: DeltaDirection) -> Self {
+        Self {
+            txid,
+            direction,
+            evicted: false,
+            observed_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn evicted(txid: String) -> Self {
+        Self {
+            evicted: true,
+            ..Self::new(txid, DeltaDirection::Remove)
+        }
+    }
 }
 
 /// Single owner of "what is in our mempool right now".
@@ -30,18 +51,22 @@ struct Inner {
 }
 
 impl Inner {
+    fn push(&mut self, txid: String, direction: DeltaDirection) -> bool {
+        self.push_entry(JournalEntry::new(txid, direction))
+    }
+
+    fn push_evicted(&mut self, txid: String) -> bool {
+        self.push_entry(JournalEntry::evicted(txid))
+    }
+
     /// Queue a new journal entry and return whether it was accepted (can be dropped
     /// if the journal is full, although reconcile_against will eventually catch up).
-    fn push(&mut self, txid: String, direction: DeltaDirection) -> bool {
+    fn push_entry(&mut self, entry: JournalEntry) -> bool {
         if self.journal.len() >= JOURNAL_CAP {
             self.degraded = true;
             return false;
         }
-        self.journal.push_back(JournalEntry {
-            txid,
-            direction,
-            observed_at: OffsetDateTime::now_utc(),
-        });
+        self.journal.push_back(entry);
         true
     }
 }
@@ -157,6 +182,14 @@ impl MempoolLedger {
             if inner.live.remove(txid) {
                 inner.push(txid.clone(), DeltaDirection::Remove);
             }
+        }
+    }
+
+    /// Only for a tx that certainly left without a block: it is never labeled confirmed.
+    pub fn assert_evicted(&self, txid: &str) {
+        let mut inner = self.inner.write().expect("mempool ledger poisoned");
+        if inner.live.remove(txid) {
+            inner.push_evicted(txid.to_string());
         }
     }
 
@@ -447,6 +480,25 @@ mod tests {
                 ("x", DeltaDirection::Add),
             ])
         );
+    }
+
+    #[test]
+    fn only_a_removal_the_node_explained_is_marked_evicted() {
+        let ledger = MempoolLedger::default();
+        ledger.assert_present(&txids(&["replaced", "gone"]));
+        ledger.begin_flush().expect("entries queued").commit();
+
+        ledger.assert_evicted("replaced");
+        ledger.assert_absent(&txids(&["gone"]));
+        ledger.assert_evicted("never_held");
+
+        let batch = ledger.begin_flush().expect("entries queued");
+        let seen: Vec<(&str, bool)> = batch
+            .entries()
+            .iter()
+            .map(|e| (e.txid.as_str(), e.evicted))
+            .collect();
+        assert_eq!(seen, vec![("replaced", true), ("gone", false)]);
     }
 
     #[test]

@@ -89,8 +89,7 @@ struct Removals {
     evicted: Vec<String>,
 }
 
-/// One `mempool_deltas` row per journal entry, each remove classified against
-/// `transactions.confirmed_at`.
+/// One `mempool_deltas` row per journal entry.
 async fn write_deltas(
     conn: &mut AsyncPgConnection,
     entries: &[JournalEntry],
@@ -98,7 +97,7 @@ async fn write_deltas(
 ) -> Result<Removals, diesel::result::Error> {
     let remove_txids = distinct_txids(entries, DeltaDirection::Remove);
 
-    let mut confirmed: HashSet<String> = HashSet::new();
+    let mut mined: HashSet<String> = HashSet::new();
     for chunk in remove_txids.chunks(MEMPOOL_DELTA_INSERT_CHUNK_SIZE) {
         bail_if(preempted)?;
         let found: Vec<String> = transactions::table
@@ -107,22 +106,28 @@ async fn write_deltas(
             .select(transactions::txid)
             .load(conn)
             .await?;
-        confirmed.extend(found);
+        mined.extend(found);
     }
 
+    let mut confirmed: HashSet<String> = HashSet::new();
     let mut evicted: HashSet<String> = HashSet::new();
     let mut rows: Vec<NewMempoolDelta> = Vec::with_capacity(entries.len());
     for entry in entries {
         let reason = match entry.direction {
             DeltaDirection::Add => DeltaReason::AddMempool,
-            DeltaDirection::Remove if confirmed.contains(&entry.txid) => {
-                DeltaReason::RemoveConfirmed
-            }
             DeltaDirection::Remove => {
-                evicted.insert(entry.txid.clone());
-                DeltaReason::RemoveEvicted
+                DeltaReason::of_removal(entry.evicted, mined.contains(&entry.txid))
             }
         };
+        match reason {
+            DeltaReason::AddMempool => {}
+            DeltaReason::RemoveConfirmed => {
+                confirmed.insert(entry.txid.clone());
+            }
+            DeltaReason::RemoveEvicted => {
+                evicted.insert(entry.txid.clone());
+            }
+        }
         rows.push(NewMempoolDelta {
             txid: entry.txid.clone(),
             reason,
