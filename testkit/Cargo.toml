@@ -9,7 +9,7 @@ shared = { path = "../shared" }
 api = { path = "../api" }
 corepc-client.workspace = true
 # Spawns a regtest bitcoind for integration tests
-bitcoind = { version = "0.43.2", default-features = false, features = [
+bitcoind = { version = "0.44.0", default-features = false, features = [
   "31_1",
   "download",
 ] }
