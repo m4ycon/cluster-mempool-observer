@@ -24,8 +24,8 @@ pub struct ClusterVersionUpdate<'a> {
 
 const REPO_LABEL: &str = "cluster_membership";
 
-/// Postgres caps a statement at 65535 bind params; `NewClusterChunk` has 7 columns.
-const CLUSTER_CHUNK_INSERT_CHUNK_SIZE: usize = 9_000;
+/// Postgres caps a statement at 65535 bind params; `NewClusterChunk` has 8 columns.
+const CLUSTER_CHUNK_INSERT_CHUNK_SIZE: usize = 8_000;
 
 /// The two ways a cluster's active life can end without being mined.
 #[derive(Clone, Copy)]

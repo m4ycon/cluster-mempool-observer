@@ -241,6 +241,23 @@ async fn batched_insert_gives_each_cluster_its_own_chunks() {
 }
 
 #[tokio::test]
+async fn batched_insert_past_the_bind_param_cap_inserts_every_cluster() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool);
+    let batch: Vec<NewCluster> = (0..9_000)
+        .map(|n| ClusterFixture::new(&[format!("tx-{n}").as_str()]).build_new_cluster())
+        .collect();
+
+    let inserted = repos
+        .cluster_membership
+        .insert_many_with_members(&batch)
+        .await
+        .expect("insert");
+
+    assert_eq!(inserted.len(), batch.len());
+}
+
+#[tokio::test]
 async fn growth_writes_a_new_version_and_retires_the_old_one() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
