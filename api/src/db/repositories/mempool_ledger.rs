@@ -1,24 +1,21 @@
-use super::{MEMPOOL_DELTA_INSERT_CHUNK_SIZE, RepoResult, TRANSACTION_INSERT_CHUNK_SIZE};
+use super::RepoResult;
 use crate::db::instrument::query;
-use crate::db::models::{
-    DeltaDirection, DeltaReason, NewMempoolDelta, NewTransaction, StoredTxFill,
-};
+use crate::db::models::{DeltaReason, StoredTxFill};
 use crate::db::pool::DbPool;
-use crate::db::schema::{mempool_deltas, transactions};
+use crate::db::schema::sql_types;
 use diesel::prelude::*;
+use diesel::sql_types::{Array, BigInt, Bool, Text, Timestamptz};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use shared::snapshot::{JournalEntry, distinct_txids};
+use shared::snapshot::JournalEntry;
 use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 
 const REPO_LABEL: &str = "mempool_ledger";
 
-pub struct FlushOutcome {
-    pub new_txids: Vec<String>,
-    pub existing: Vec<(String, StoredTxFill)>,
-    pub confirmed: Vec<String>,
-    pub evicted: Vec<String>,
-}
+/// How many entries one statement writes. A block that arrives during a flush
+/// can only interrupt it between two statements, so the more entries in each,
+/// the longer the block waits.
+const ENTRIES_PER_PREEMPTION_CHECK: usize = 1000;
 
 #[derive(Clone)]
 pub struct MempoolLedgerRepository {
@@ -43,28 +40,15 @@ impl MempoolLedgerRepository {
         preempted: &(dyn Fn() -> bool + Sync),
     ) -> RepoResult<Option<FlushOutcome>> {
         if entries.is_empty() {
-            return Ok(Some(FlushOutcome {
-                new_txids: Vec::new(),
-                existing: Vec::new(),
-                confirmed: Vec::new(),
-                evicted: Vec::new(),
-            }));
+            return Ok(Some(FlushOutcome::default()));
         }
 
         query(&self.pool, REPO_LABEL, "write_batch", async |conn| {
             let written = conn
                 .transaction::<_, diesel::result::Error, _>(async |conn| {
-                    let removed = write_deltas(conn, entries, preempted).await?;
-                    let (new_txids, existing) =
-                        insert_hollow_transactions(conn, entries, preempted).await?;
+                    let outcome = write_entries(conn, entries, preempted).await?;
                     bail_if(preempted)?;
-
-                    Ok(FlushOutcome {
-                        new_txids,
-                        existing,
-                        confirmed: removed.confirmed,
-                        evicted: removed.evicted,
-                    })
+                    Ok(outcome)
                 })
                 .await;
             match written {
@@ -84,136 +68,125 @@ fn bail_if(preempted: &(dyn Fn() -> bool + Sync)) -> Result<(), diesel::result::
     Ok(())
 }
 
-struct Removals {
-    confirmed: Vec<String>,
-    evicted: Vec<String>,
-}
-
-/// One `mempool_deltas` row per journal entry.
-async fn write_deltas(
+/// One `mempool_deltas` row per journal entry, and a hollow `transactions` row
+/// for every added txid with no row yet.
+async fn write_entries(
     conn: &mut AsyncPgConnection,
     entries: &[JournalEntry],
     preempted: &(dyn Fn() -> bool + Sync),
-) -> Result<Removals, diesel::result::Error> {
-    let remove_txids = distinct_txids(entries, DeltaDirection::Remove);
-
-    let mut mined: HashSet<String> = HashSet::new();
-    for chunk in remove_txids.chunks(MEMPOOL_DELTA_INSERT_CHUNK_SIZE) {
+) -> Result<FlushOutcome, diesel::result::Error> {
+    let mut outcome = FlushOutcome::default();
+    let mut seen: HashSet<(&str, DeltaReason)> = HashSet::new();
+    for chunk in entries.chunks(ENTRIES_PER_PREEMPTION_CHECK) {
         bail_if(preempted)?;
-        let found: Vec<String> = transactions::table
-            .filter(transactions::txid.eq_any(chunk))
-            .filter(transactions::confirmed_at.is_not_null())
-            .select(transactions::txid)
-            .load(conn)
-            .await?;
-        mined.extend(found);
-    }
+        let rows: HashMap<String, ExistingTxRow> = write_chunk(conn, chunk)
+            .await?
+            .into_iter()
+            .map(|row| (row.txid.clone(), row))
+            .collect();
 
-    let mut confirmed: HashSet<String> = HashSet::new();
-    let mut evicted: HashSet<String> = HashSet::new();
-    let mut rows: Vec<NewMempoolDelta> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let reason = match entry.direction {
-            DeltaDirection::Add => DeltaReason::AddMempool,
-            DeltaDirection::Remove => {
-                DeltaReason::of_removal(entry.evicted, mined.contains(&entry.txid))
-            }
-        };
-        match reason {
-            DeltaReason::AddMempool => {}
-            DeltaReason::RemoveConfirmed => {
-                confirmed.insert(entry.txid.clone());
-            }
-            DeltaReason::RemoveEvicted => {
-                evicted.insert(entry.txid.clone());
+        for entry in chunk {
+            let row = rows.get(&entry.txid);
+            let reason = DeltaReason::of_entry(entry, row.is_some_and(|row| row.mined));
+            if seen.insert((&entry.txid, reason)) {
+                outcome.record(&entry.txid, reason, row);
             }
         }
-        rows.push(NewMempoolDelta {
-            txid: entry.txid.clone(),
-            reason,
-            created_at: entry.observed_at,
-        });
     }
-
-    for chunk in rows.chunks(MEMPOOL_DELTA_INSERT_CHUNK_SIZE) {
-        bail_if(preempted)?;
-        diesel::insert_into(mempool_deltas::table)
-            .values(chunk)
-            .execute(conn)
-            .await?;
-    }
-
-    Ok(Removals {
-        confirmed: confirmed.into_iter().collect(),
-        evicted: evicted.into_iter().collect(),
-    })
+    Ok(outcome)
 }
 
-/// A hollow `transactions` row for every added txid with no row yet.
-/// Returns those txids, and the added txids that already had a row.
-async fn insert_hollow_transactions(
+/// Returns the rows the chunk's txids already had.
+async fn write_chunk(
     conn: &mut AsyncPgConnection,
-    entries: &[JournalEntry],
-    preempted: &(dyn Fn() -> bool + Sync),
-) -> Result<(Vec<String>, Vec<(String, StoredTxFill)>), diesel::result::Error> {
-    let add_txids = distinct_txids(entries, DeltaDirection::Add);
-
-    let mut existing: Vec<(String, StoredTxFill)> = Vec::new();
-    for chunk in add_txids.chunks(MEMPOOL_DELTA_INSERT_CHUNK_SIZE) {
-        bail_if(preempted)?;
-        let found: Vec<(String, StoredTxFill)> = transactions::table
-            .filter(transactions::txid.eq_any(chunk))
-            .select((
-                transactions::txid,
-                (
-                    transactions::input_txids.is_not_null(),
-                    transactions::weight,
-                    transactions::fee.is_not_null(),
-                ),
-            ))
-            .load(conn)
-            .await?;
-        existing.extend(found);
-    }
-
-    let existing_txids: HashSet<&str> = existing.iter().map(|(txid, _)| txid.as_str()).collect();
-    let new_txids: Vec<String> = add_txids
-        .into_iter()
-        .filter(|txid| !existing_txids.contains(txid.as_str()))
-        .collect();
-
-    let first_added_at = first_added_at(entries);
-    let rows: Vec<NewTransaction> = new_txids
+    chunk: &[JournalEntry],
+) -> Result<Vec<ExistingTxRow>, diesel::result::Error> {
+    let txids: Vec<&str> = chunk.iter().map(|entry| entry.txid.as_str()).collect();
+    let observed_at: Vec<OffsetDateTime> = chunk.iter().map(|entry| entry.observed_at).collect();
+    // only the statement knows which txids are mined, so each entry brings both answers
+    let if_mined: Vec<DeltaReason> = chunk
         .iter()
-        .map(|txid| NewTransaction {
-            first_seen_at: first_added_at[txid.as_str()],
-            ..NewTransaction::hollow(txid)
-        })
+        .map(|entry| DeltaReason::of_entry(entry, true))
         .collect();
-    let rows = NewTransaction::sorted_by_txid(&rows);
-    for chunk in rows.chunks(TRANSACTION_INSERT_CHUNK_SIZE) {
-        bail_if(preempted)?;
-        diesel::insert_into(transactions::table)
-            .values(chunk.to_vec())
-            .on_conflict(transactions::txid)
-            .do_nothing()
-            .execute(conn)
-            .await?;
-    }
+    let if_not_mined: Vec<DeltaReason> = chunk
+        .iter()
+        .map(|entry| DeltaReason::of_entry(entry, false))
+        .collect();
 
-    Ok((new_txids, existing))
+    // rows go in by txid, as every other insert of several txs does, so two of
+    // them cannot deadlock; "C" is the order of `NewTransaction::sorted_by_txid`
+    diesel::sql_query(
+        "WITH entry AS ( \
+             SELECT * FROM unnest($1, $2, $3, $4) WITH ORDINALITY \
+                 AS e(txid, if_mined, if_not_mined, observed_at, n) \
+         ), existing AS ( \
+             SELECT t.txid, t.input_txids IS NOT NULL AS has_parents, t.weight, \
+                    t.fee IS NOT NULL AS has_fee, t.confirmed_at IS NOT NULL AS mined \
+               FROM (SELECT DISTINCT txid FROM entry) e \
+               JOIN transactions t ON t.txid = e.txid \
+         ), delta AS ( \
+             INSERT INTO mempool_deltas (txid, reason, created_at) \
+             SELECT e.txid, CASE WHEN x.mined THEN e.if_mined ELSE e.if_not_mined END, \
+                    e.observed_at \
+               FROM entry e LEFT JOIN existing x ON x.txid = e.txid \
+              ORDER BY e.n \
+         ), hollow AS ( \
+             INSERT INTO transactions (txid, weight, first_seen_at) \
+             SELECT DISTINCT ON (e.txid COLLATE \"C\") e.txid, 0, e.observed_at \
+               FROM entry e \
+              WHERE e.if_mined = $5 \
+                AND NOT EXISTS (SELECT FROM existing x WHERE x.txid = e.txid) \
+              ORDER BY e.txid COLLATE \"C\", e.n \
+             ON CONFLICT (txid) DO NOTHING \
+         ) \
+         SELECT * FROM existing",
+    )
+    .bind::<Array<Text>, _>(txids)
+    .bind::<Array<sql_types::DeltaReason>, _>(if_mined)
+    .bind::<Array<sql_types::DeltaReason>, _>(if_not_mined)
+    .bind::<Array<Timestamptz>, _>(observed_at)
+    .bind::<sql_types::DeltaReason, _>(DeltaReason::AddMempool)
+    .load(conn)
+    .await
 }
 
-/// When each added txid was first observed in this batch, so a row written
-/// after a held gate still says when the tx arrived.
-fn first_added_at(entries: &[JournalEntry]) -> HashMap<&str, OffsetDateTime> {
-    let mut first: HashMap<&str, OffsetDateTime> = HashMap::new();
-    for entry in entries {
-        if entry.direction == DeltaDirection::Add {
-            first
-                .entry(entry.txid.as_str())
-                .or_insert(entry.observed_at);
+#[derive(Default)]
+pub struct FlushOutcome {
+    pub new_txids: Vec<String>,
+    pub existing: Vec<(String, StoredTxFill)>,
+    pub confirmed: Vec<String>,
+    pub evicted: Vec<String>,
+}
+
+impl FlushOutcome {
+    fn record(&mut self, txid: &str, reason: DeltaReason, row: Option<&ExistingTxRow>) {
+        let txid = txid.to_string();
+        match (reason, row) {
+            (DeltaReason::AddMempool, None) => self.new_txids.push(txid),
+            (DeltaReason::AddMempool, Some(row)) => self.existing.push((
+                txid,
+                StoredTxFill {
+                    has_parents: row.has_parents,
+                    weight: row.weight,
+                    has_fee: row.has_fee,
+                },
+            )),
+            (DeltaReason::RemoveConfirmed, _) => self.confirmed.push(txid),
+            (DeltaReason::RemoveEvicted, _) => self.evicted.push(txid),
         }
     }
-    first
+}
+
+#[derive(QueryableByName)]
+struct ExistingTxRow {
+    #[diesel(sql_type = Text)]
+    txid: String,
+    #[diesel(sql_type = Bool)]
+    has_parents: bool,
+    #[diesel(sql_type = BigInt)]
+    weight: i64,
+    #[diesel(sql_type = Bool)]
+    has_fee: bool,
+    #[diesel(sql_type = Bool)]
+    mined: bool,
 }

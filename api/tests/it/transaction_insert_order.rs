@@ -248,13 +248,12 @@ async fn write_batch_survives_a_racing_hollow_insert() {
     let below = id_range(prefix, 1, 24);
     let above = id_range(prefix, 600, 624);
 
-    // order fed to write_batch does not matter: distinct_txids collects it
-    // into a HashSet, so the insertion order it produces is unsorted-random
-    let all: Vec<String> = below
+    // deliberately non-ascending: above-rows first, then held, then below-rows
+    let all: Vec<String> = above
         .iter()
         .cloned()
         .chain(std::iter::once(held.clone()))
-        .chain(above.iter().cloned())
+        .chain(below.iter().cloned())
         .collect();
     let entries: Vec<JournalEntry> = all
         .iter()

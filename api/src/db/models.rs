@@ -5,6 +5,7 @@ use crate::db::schema::{
 use diesel::prelude::*;
 use shared::feerate_comparison::DiagramSegment;
 use shared::models::ClusterChunk;
+use shared::snapshot::JournalEntry;
 use time::OffsetDateTime;
 
 // region: blocks
@@ -163,7 +164,7 @@ pub struct BackfilledParts {
 pub use shared::models::DeltaDirection;
 
 /// Why a txid entered or left the mempool
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel_derive_enum::DbEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, diesel_derive_enum::DbEnum)]
 #[ExistingTypePath = "crate::db::schema::sql_types::DeltaReason"]
 #[DbValueStyle = "snake_case"]
 pub enum DeltaReason {
@@ -190,11 +191,11 @@ impl DeltaReason {
         }
     }
 
-    pub fn of_removal(evicted: bool, mined: bool) -> Self {
-        if mined && !evicted {
-            DeltaReason::RemoveConfirmed
-        } else {
-            DeltaReason::RemoveEvicted
+    pub fn of_entry(entry: &JournalEntry, mined: bool) -> Self {
+        match entry.direction {
+            DeltaDirection::Add => DeltaReason::AddMempool,
+            DeltaDirection::Remove if mined && !entry.evicted => DeltaReason::RemoveConfirmed,
+            DeltaDirection::Remove => DeltaReason::RemoveEvicted,
         }
     }
 

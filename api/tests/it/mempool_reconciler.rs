@@ -383,8 +383,7 @@ async fn a_failure_in_the_second_chunk_rolls_back_the_first_and_the_deltas() {
         .collect();
 
     // A sequence, not a row count: sequences ignore transaction visibility, so
-    // the 1001st insert trips regardless of which chunk the hasher put a txid
-    // in. `distinct_txids` iterates a HashSet, so the order is not ours to pick.
+    // the 1001st insert trips even though the first 1000 are not committed.
     {
         let mut conn = pool.get().await.expect("checkout connection");
         diesel::sql_query("CREATE SEQUENCE chunk_atomicity_counter")
@@ -508,8 +507,8 @@ async fn a_preempted_write_batch_leaves_nothing_behind_whichever_check_trips() {
 
         if written.is_some() {
             assert_eq!(
-                trips_at, 5,
-                "one check before each of this batch's four statements, and one before commit"
+                trips_at, 2,
+                "one check before this batch's only statement, and one before commit"
             );
             assert_eq!((deltas, txs), (3, 2), "once nothing trips, the batch lands");
             break;
