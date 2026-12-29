@@ -6,6 +6,9 @@ use corepc_client::types::v31::GetMempoolEntry;
 use shared::models::{GetRawTransactionModel, MempoolEntrySummary};
 use std::future::Future;
 
+/// One result per txid asked, in the order asked.
+pub type EachResult<T> = Vec<Result<T, ObserverError>>;
+
 pub trait TransactionRetriever: Clone + Send + Sync {
     /// Fetches a transaction by txid.
     fn get_raw_transaction(
@@ -19,14 +22,16 @@ pub trait TransactionRetriever: Clone + Send + Sync {
         txid: &str,
     ) -> impl Future<Output = Result<MempoolEntrySummary, ObserverError>> + Send;
 
-    /// Both fetches in one round trip.
-    fn get_raw_transaction_and_mempool_entry(
+    /// The raw form of each of `raw_txids` and the mempool entry of each of
+    /// `entry_txids`, in one round trip.
+    fn get_raw_transactions_and_mempool_entries(
         &self,
-        txid: &str,
+        raw_txids: &[&str],
+        entry_txids: &[&str],
     ) -> impl Future<
         Output = (
-            Result<GetRawTransactionModel, ObserverError>,
-            Result<MempoolEntrySummary, ObserverError>,
+            EachResult<GetRawTransactionModel>,
+            EachResult<MempoolEntrySummary>,
         ),
     > + Send;
 }
@@ -72,40 +77,62 @@ impl TransactionRetriever for TransactionRpcRetriever {
         entry_summary(&txid, response)
     }
 
-    async fn get_raw_transaction_and_mempool_entry(
+    async fn get_raw_transactions_and_mempool_entries(
         &self,
-        txid: &str,
+        raw_txids: &[&str],
+        entry_txids: &[&str],
     ) -> (
-        Result<GetRawTransactionModel, ObserverError>,
-        Result<MempoolEntrySummary, ObserverError>,
+        EachResult<GetRawTransactionModel>,
+        EachResult<MempoolEntrySummary>,
     ) {
-        let txid = match parse_txid(txid) {
-            Ok(txid) => txid,
-            Err(e) => return (Err(e.clone()), Err(e)),
-        };
-
         let mut batch = Batch::default();
-        let raw_slot = batch.get_raw_transaction_verbose(txid);
-        let entry_slot = batch.get_mempool_entry(txid);
+        let raw_slots: Vec<_> = raw_txids
+            .iter()
+            .map(|txid| parse_txid(txid).map(|txid| batch.get_raw_transaction_verbose(txid)))
+            .collect();
+        let entry_slots: Vec<_> = entry_txids
+            .iter()
+            .map(|txid| parse_txid(txid).map(|txid| (txid, batch.get_mempool_entry(txid))))
+            .collect();
 
-        let mut replies = match self
-            .rpc
-            .call_batch("getrawtransaction+getmempoolentry", batch)
-            .await
-        {
-            Ok(replies) => replies,
-            Err(e) => return (Err(e.clone()), Err(e)),
+        // the client rejects a batch with no request in it
+        let mut replies = if batch.methods().next().is_none() {
+            Err(ObserverError::InvalidParams("no valid txid".into()))
+        } else {
+            self.rpc
+                .call_batch("getrawtransaction+getmempoolentry", batch)
+                .await
         };
 
-        let raw = replies
-            .take(raw_slot)
-            .map(|response| GetRawTransactionModel::from(&response))
-            .map_err(|e| raw_not_found_as_missing(ObserverError::FailedToFetch(e.to_string())));
-        let entry = replies
-            .take(entry_slot)
-            .map_err(|e| entry_not_found_as_missing(ObserverError::FailedToFetch(e.to_string())))
-            .and_then(|response| entry_summary(&txid, response));
-        (raw, entry)
+        let raws = raw_slots
+            .into_iter()
+            .map(|slot| {
+                let slot = slot?;
+                replies
+                    .as_mut()
+                    .map_err(|e| e.clone())?
+                    .take(slot)
+                    .map(|response| GetRawTransactionModel::from(&response))
+                    .map_err(|e| {
+                        raw_not_found_as_missing(ObserverError::FailedToFetch(e.to_string()))
+                    })
+            })
+            .collect();
+        let entries = entry_slots
+            .into_iter()
+            .map(|slot| {
+                let (txid, slot) = slot?;
+                let response = replies
+                    .as_mut()
+                    .map_err(|e| e.clone())?
+                    .take(slot)
+                    .map_err(|e| {
+                        entry_not_found_as_missing(ObserverError::FailedToFetch(e.to_string()))
+                    })?;
+                entry_summary(&txid, response)
+            })
+            .collect();
+        (raws, entries)
     }
 }
 

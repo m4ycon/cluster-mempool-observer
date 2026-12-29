@@ -20,16 +20,17 @@ async fn raw_transaction_and_mempool_entry_come_back_from_one_batch() {
     // execution
     let (recorder, handle) = local_recorder();
     let guard = metrics::set_default_local_recorder(&recorder);
-    let (raw, entry) = retriever
-        .get_raw_transaction_and_mempool_entry(&txid.to_string())
+    let txid = txid.to_string();
+    let (mut raws, mut entries) = retriever
+        .get_raw_transactions_and_mempool_entries(&[&txid], &[&txid])
         .await;
     drop(guard);
 
     // assertion
-    let raw = raw.expect("raw tx");
-    let entry = entry.expect("mempool entry");
-    assert_eq!(raw.txid, txid.to_string());
-    assert_eq!(entry.txid, txid.to_string());
+    let raw = raws.remove(0).expect("raw tx");
+    let entry = entries.remove(0).expect("mempool entry");
+    assert_eq!(raw.txid, txid);
+    assert_eq!(entry.txid, txid);
     assert!(!raw.input_txids.is_empty(), "a wallet send spends an input");
     assert!(entry.fee_in_sats > 0, "a wallet send pays a fee");
     assert_eq!(raw.weight, u64::from(entry.weight));
@@ -62,12 +63,13 @@ async fn raw_transaction_and_mempool_entry_report_a_mined_tx_as_missing_in_both(
     let retriever = TransactionRpcRetriever::new(rpc);
 
     // execution
-    let (raw, entry) = retriever
-        .get_raw_transaction_and_mempool_entry(&txid.to_string())
+    let txid = txid.to_string();
+    let (mut raws, mut entries) = retriever
+        .get_raw_transactions_and_mempool_entries(&[&txid], &[&txid])
         .await;
 
     // assertion
-    for err in [raw.err(), entry.err()] {
+    for err in [raws.remove(0).err(), entries.remove(0).err()] {
         let err = err.expect("a mined tx is not in the mempool");
         assert!(
             matches!(err, ObserverError::TxNotFoundInMempool(_)),

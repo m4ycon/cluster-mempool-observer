@@ -1,6 +1,6 @@
 #![cfg(feature = "db_integration_tests")]
 
-use api::db::models::{BackfillNeeds, DeltaReason, NewTransaction, Transaction};
+use api::db::models::{BackfilledParts, DeltaReason, NewTransaction, Transaction, TxBackfill};
 use api::db::schema::transactions;
 use api::db::{
     BlockRepository, DbPool, MempoolDeltaRepository, TRANSACTION_INSERT_CHUNK_SIZE,
@@ -12,7 +12,7 @@ use testkit::fixtures::{
     MempoolDeltaFixture, MempoolEntryFixture, NewBlockFixture, RawTxFixture, TX_FEE, TX_WEIGHT,
     TxFixture, seed_txs,
 };
-use testkit::postgres::isolated_pool;
+use testkit::postgres::{autocommit_pool_with_max_size, isolated_pool};
 use time::OffsetDateTime;
 
 #[tokio::test]
@@ -136,150 +136,227 @@ async fn stored(repo: &TransactionRepository, txid: &str) -> Transaction {
         .expect("row exists")
 }
 
+fn fetched(txid: &str, raw: Option<(&[&str], i64)>, fee: Option<i64>) -> TxBackfill {
+    TxBackfill {
+        txid: txid.to_string(),
+        parents_and_weight: raw.map(|(parents, weight)| {
+            (
+                parents.iter().map(|txid| txid.to_string()).collect(),
+                weight,
+            )
+        }),
+        fee,
+    }
+}
+
+fn filled(txid: &str, parents_and_weight: bool, fee: bool) -> BackfilledParts {
+    BackfilledParts {
+        txid: txid.to_string(),
+        parents_and_weight,
+        fee,
+    }
+}
+
 #[tokio::test]
-async fn backfill_raw_sets_parents_and_weight_and_reports_the_fee_still_owed() {
+async fn backfill_fills_each_row_with_the_parts_that_came_back() {
     let pool = isolated_pool().await;
     let repo = TransactionRepository::new(pool);
+    seed_txs(&repo, &["both", "raw-only", "fee-only", "no-parents"]).await;
 
-    repo.insert(&TxFixture::new("deadbeef").build())
+    let mut parts = repo
+        .backfill_unlocked(&[
+            fetched("both", Some((&["parent-a", "parent-b"], 797)), Some(11)),
+            fetched("raw-only", Some((&["parent-c"], 600)), None),
+            fetched("fee-only", None, Some(22)),
+            fetched("no-parents", Some((&[], 500)), None),
+            fetched("no-row", None, Some(33)),
+        ])
         .await
-        .expect("insert hollow tx");
-
-    let fill = repo
-        .backfill_raw(
-            "deadbeef",
-            &["parent-a".to_string(), "parent-b".to_string()],
-            797,
-        )
-        .await
-        .expect("backfill raw")
-        .expect("the hollow row was filled");
-    assert_eq!(fill.backfill_needs(), Some(BackfillNeeds::FEE_ONLY));
-
-    let row = stored(&repo, "deadbeef").await;
+        .expect("backfill");
+    parts.sort_by(|a, b| a.txid.cmp(&b.txid));
     assert_eq!(
-        row.input_txids,
+        parts,
+        [
+            filled("both", true, true),
+            filled("fee-only", false, true),
+            filled("no-parents", true, false),
+            filled("raw-only", true, false),
+        ]
+    );
+
+    let both = stored(&repo, "both").await;
+    assert_eq!(
+        both.input_txids,
         Some(vec!["parent-a".to_string(), "parent-b".to_string()])
     );
-    assert_eq!(row.weight, 797);
-    assert_eq!(row.fee, None);
-    assert!(!row.is_complete(), "incomplete while the fee is missing");
+    assert_eq!((both.weight, both.fee), (797, Some(11)));
+
+    let raw_only = stored(&repo, "raw-only").await;
+    assert_eq!(raw_only.input_txids, Some(vec!["parent-c".to_string()]));
+    assert_eq!((raw_only.weight, raw_only.fee), (600, None));
+
+    let fee_only = stored(&repo, "fee-only").await;
+    assert_eq!(fee_only.input_txids, None);
+    assert_eq!((fee_only.weight, fee_only.fee), (0, Some(22)));
+    assert_eq!(stored(&repo, "no-parents").await.input_txids, Some(vec![]));
 }
 
 #[tokio::test]
-async fn backfill_raw_completes_a_row_whose_fee_is_already_known() {
+async fn backfill_never_overwrites_what_the_row_already_has() {
     let pool = isolated_pool().await;
     let repo = TransactionRepository::new(pool);
-
-    // what bootstrap writes: fee and weight from the verbose entry, no parents
-    repo.insert(&NewTransaction::from(
-        &MempoolEntryFixture::new("deadbeef").build(),
-    ))
-    .await
-    .expect("insert bootstrap row");
-
-    let fill = repo
-        .backfill_raw("deadbeef", &["parent".to_string()], 200)
-        .await
-        .expect("backfill raw")
-        .expect("the row lacking parents was filled");
-    assert_eq!(fill.backfill_needs(), None);
-
-    let row = stored(&repo, "deadbeef").await;
-    assert_eq!(row.fee, Some(TX_FEE));
-    assert!(row.is_complete());
-}
-
-#[tokio::test]
-async fn backfill_raw_is_a_no_op_when_row_already_has_parents() {
-    let pool = isolated_pool().await;
-    let repo = TransactionRepository::new(pool);
-
     repo.insert(
-        &TxFixture::new("deadbeef")
+        &TxFixture::new("complete")
             .sized()
             .with_input_txids(&["already-known"])
             .with_fee(Some(500))
             .build(),
     )
     .await
-    .expect("insert confirmed tx with parents");
-
-    let fill = repo
-        .backfill_raw("deadbeef", &["late-parent".to_string()], 999)
-        .await
-        .expect("backfill raw");
-    assert_eq!(fill, None);
-
-    let row = stored(&repo, "deadbeef").await;
-    assert_eq!(row.input_txids, Some(vec!["already-known".to_string()]));
-    assert_eq!(row.weight, TX_WEIGHT);
-    assert_eq!(row.fee, Some(500));
-}
-
-#[tokio::test]
-async fn backfill_fee_completes_a_row_that_already_has_parents_and_weight() {
-    let pool = isolated_pool().await;
-    let repo = TransactionRepository::new(pool);
-
-    repo.insert(
-        &TxFixture::new("deadbeef")
-            .with_weight(TX_WEIGHT)
-            .with_input_txids(&["parent"])
-            .build(),
-    )
+    .expect("insert complete row");
+    // what bootstrap writes: fee and weight from the verbose entry, no parents
+    repo.insert(&NewTransaction::from(
+        &MempoolEntryFixture::new("no-parents").build(),
+    ))
     .await
-    .expect("insert row missing only the fee");
+    .expect("insert bootstrap row");
 
-    let fill = repo
-        .backfill_fee("deadbeef", 1234)
+    let mut parts = repo
+        .backfill_unlocked(&[
+            fetched("complete", Some((&["late-parent"], 999)), Some(999)),
+            fetched("no-parents", Some((&["parent"], 200)), Some(999)),
+        ])
         .await
-        .expect("backfill fee")
-        .expect("the row lacking a fee was filled");
-    assert_eq!(fill.backfill_needs(), None);
+        .expect("backfill");
+    parts.sort_by(|a, b| a.txid.cmp(&b.txid));
+    assert_eq!(
+        parts,
+        [
+            filled("complete", false, false),
+            filled("no-parents", true, false)
+        ]
+    );
 
-    let row = stored(&repo, "deadbeef").await;
-    assert_eq!(row.fee, Some(1234));
-    assert!(row.is_complete());
+    let complete = stored(&repo, "complete").await;
+    assert_eq!(
+        complete.input_txids,
+        Some(vec!["already-known".to_string()])
+    );
+    assert_eq!((complete.weight, complete.fee), (TX_WEIGHT, Some(500)));
+
+    let no_parents = stored(&repo, "no-parents").await;
+    assert_eq!(no_parents.input_txids, Some(vec!["parent".to_string()]));
+    assert_eq!(no_parents.fee, Some(TX_FEE));
 }
 
 #[tokio::test]
-async fn backfill_fee_leaves_a_row_incomplete_while_its_parents_are_missing() {
+async fn backfill_keeps_both_parts_of_a_txid_that_comes_twice() {
     let pool = isolated_pool().await;
     let repo = TransactionRepository::new(pool);
+    seed_txs(&repo, &["twice"]).await;
 
-    repo.insert(&TxFixture::new("deadbeef").build())
+    let parts = repo
+        .backfill_unlocked(&[
+            fetched("twice", None, Some(11)),
+            fetched("twice", Some((&["parent"], 600)), None),
+        ])
         .await
-        .expect("insert hollow tx");
-
-    let fill = repo
-        .backfill_fee("deadbeef", 1234)
-        .await
-        .expect("backfill fee")
-        .expect("the row lacking a fee was filled");
-    assert_eq!(fill.backfill_needs(), Some(BackfillNeeds::RAW_ONLY));
-
-    let row = stored(&repo, "deadbeef").await;
-    assert_eq!(row.fee, Some(1234));
-    assert!(row.input_txids.is_none(), "parents are still missing");
-    assert!(!row.is_complete());
+        .expect("backfill");
+    assert_eq!(parts, [filled("twice", true, true)]);
+    assert!(stored(&repo, "twice").await.is_complete());
 }
 
 #[tokio::test]
-async fn backfill_fee_never_overwrites_a_stored_fee() {
-    let pool = isolated_pool().await;
-    let repo = TransactionRepository::new(pool);
+async fn backfill_leaves_out_a_locked_row_instead_of_waiting_for_it() {
+    let pool = autocommit_pool_with_max_size(2).await;
+    let repo = TransactionRepository::new(pool.clone());
+    seed_txs(&repo, &["free", "locked"]).await;
 
-    repo.insert(&TxFixture::new("deadbeef").with_fee(Some(500)).build())
+    let mut conn = pool.get().await.expect("connection");
+    diesel::sql_query("BEGIN")
+        .execute(&mut conn)
         .await
-        .expect("insert row with a fee");
+        .expect("begin");
+    diesel::update(transactions::table.filter(transactions::txid.eq("locked")))
+        .set(transactions::fee.eq(Some(500)))
+        .execute(&mut conn)
+        .await
+        .expect("lock the row");
 
-    let fill = repo
-        .backfill_fee("deadbeef", 999)
+    let locked = fetched("locked", Some((&["parent"], 600)), Some(11));
+    let parts = repo
+        .backfill_unlocked(&[fetched("free", None, Some(11)), locked.clone()])
         .await
-        .expect("backfill fee");
-    assert_eq!(fill, None);
-    assert_eq!(stored(&repo, "deadbeef").await.fee, Some(500));
+        .expect("backfill");
+    assert_eq!(parts, [filled("free", false, true)]);
+
+    let waiting = tokio::spawn({
+        let repo = repo.clone();
+        async move { repo.backfill_one(&locked).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "it waits for the lock");
+    diesel::sql_query("COMMIT")
+        .execute(&mut conn)
+        .await
+        .expect("commit");
+
+    let parts = waiting.await.expect("task").expect("backfill");
+    let row = stored(&repo, "locked").await;
+    diesel::delete(transactions::table.filter(transactions::txid.eq_any(["free", "locked"])))
+        .execute(&mut conn)
+        .await
+        .expect("cleanup rows");
+
+    assert_eq!(parts, Some(filled("locked", true, false)));
+    assert_eq!(row.fee, Some(500), "the fee committed meanwhile wins");
+}
+
+#[tokio::test]
+async fn backfill_keeps_what_the_lock_holder_committed_while_it_waited() {
+    let pool = autocommit_pool_with_max_size(2).await;
+    let repo = TransactionRepository::new(pool.clone());
+    seed_txs(&repo, &["mined"]).await;
+
+    let mut conn = pool.get().await.expect("connection");
+    diesel::sql_query("BEGIN")
+        .execute(&mut conn)
+        .await
+        .expect("begin");
+    diesel::update(transactions::table.filter(transactions::txid.eq("mined")))
+        .set((
+            transactions::fee.eq(Some(500)),
+            transactions::weight.eq(700),
+            transactions::input_txids.eq(Some(vec!["block-parent"])),
+        ))
+        .execute(&mut conn)
+        .await
+        .expect("fill the row");
+
+    let waiting = tokio::spawn({
+        let repo = repo.clone();
+        async move {
+            repo.backfill_one(&fetched("mined", Some((&["late-parent"], 600)), Some(11)))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "it waits for the lock");
+    diesel::sql_query("COMMIT")
+        .execute(&mut conn)
+        .await
+        .expect("commit");
+
+    let parts = waiting.await.expect("task").expect("backfill");
+    let row = stored(&repo, "mined").await;
+    diesel::delete(transactions::table.filter(transactions::txid.eq("mined")))
+        .execute(&mut conn)
+        .await
+        .expect("cleanup row");
+
+    assert_eq!(parts, Some(filled("mined", false, false)));
+    assert_eq!(row.input_txids, Some(vec!["block-parent".to_string()]));
+    assert_eq!((row.weight, row.fee), (700, Some(500)));
 }
 
 #[tokio::test]
@@ -409,7 +486,7 @@ async fn incomplete_live_txids_drop_a_row_only_once_it_lacks_nothing() {
     seed_txs(&repo, &["backfilled", "mined", "upserted"]).await;
     enter_mempool(&pool, &["backfilled", "mined", "upserted"]).await;
 
-    repo.backfill_raw("backfilled", &["parent".to_string()], TX_WEIGHT)
+    repo.backfill_unlocked(&[fetched("backfilled", Some((&["parent"], TX_WEIGHT)), None)])
         .await
         .expect("backfill raw");
     repo.insert_many(&[NewTransaction::from(
@@ -423,7 +500,7 @@ async fn incomplete_live_txids_drop_a_row_only_once_it_lacks_nothing() {
         "each row still lacks something"
     );
 
-    repo.backfill_fee("backfilled", TX_FEE)
+    repo.backfill_unlocked(&[fetched("backfilled", None, Some(TX_FEE))])
         .await
         .expect("backfill fee");
     BlockRepository::new(pool.clone())

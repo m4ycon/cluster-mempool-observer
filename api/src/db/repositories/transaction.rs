@@ -1,11 +1,12 @@
 use super::RepoResult;
 use crate::db::instrument::query;
-use crate::db::models::{NewTransaction, StoredTxFill, Transaction};
+use crate::db::models::{BackfilledParts, NewTransaction, StoredTxFill, Transaction, TxBackfill};
 use crate::db::pool::DbPool;
 use crate::db::schema::{blocks, incomplete_txids, live_mempool_txids, transactions};
 use diesel::prelude::*;
+use diesel::sql_types::{Array, BigInt, Nullable, Text};
 use diesel::upsert::excluded;
-use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use time::OffsetDateTime;
 
 const REPO_LABEL: &str = "transaction";
@@ -172,54 +173,83 @@ impl TransactionRepository {
         Ok(ids.into_iter().flatten().collect())
     }
 
-    /// Fills the parents and weight a `getrawtransaction` fetch supplies, then
-    /// reports what the row still lacks. `None` when it already had both --
-    /// the block path may fill a row between fetch and write.
-    pub async fn backfill_raw(
+    /// Fills what each row lacks from `fetched`, never over data already there.
+    /// A row another transaction has locked is left out of the result, and so
+    /// is a txid with no row.
+    ///
+    /// Waiting for a locked row while holding others could deadlock with the
+    /// cluster writes, which lock the same rows in another order.
+    pub async fn backfill_unlocked(
         &self,
-        txid: &str,
-        input_txids: &[String],
-        weight: i64,
-    ) -> RepoResult<Option<StoredTxFill>> {
-        query(&self.pool, REPO_LABEL, "backfill_raw", async |conn| {
-            diesel::update(transactions::table)
-                .filter(transactions::txid.eq(txid))
-                .filter(
-                    transactions::input_txids
-                        .is_null()
-                        .or(transactions::weight.eq(0)),
-                )
-                .set((
-                    transactions::input_txids.eq(Some(input_txids)),
-                    transactions::weight.eq(weight),
-                ))
-                .returning((
-                    transactions::input_txids.is_not_null(),
-                    transactions::weight,
-                    transactions::fee.is_not_null(),
-                ))
-                .get_result(conn)
-                .await
-                .optional()
+        fetched: &[TxBackfill],
+    ) -> RepoResult<Vec<BackfilledParts>> {
+        query(&self.pool, REPO_LABEL, "backfill_unlocked", async |conn| {
+            backfill(conn, fetched, true).await
         })
         .await
     }
 
-    pub async fn backfill_fee(&self, txid: &str, fee: i64) -> RepoResult<Option<StoredTxFill>> {
-        query(&self.pool, REPO_LABEL, "backfill_fee", async |conn| {
-            diesel::update(transactions::table)
-                .filter(transactions::txid.eq(txid))
-                .filter(transactions::fee.is_null())
-                .set(transactions::fee.eq(Some(fee)))
-                .returning((
-                    transactions::input_txids.is_not_null(),
-                    transactions::weight,
-                    transactions::fee.is_not_null(),
-                ))
-                .get_result(conn)
-                .await
-                .optional()
+    /// As [`Self::backfill_unlocked`] for one row, waiting for it if locked.
+    /// `None` when there is no such row.
+    pub async fn backfill_one(&self, fetched: &TxBackfill) -> RepoResult<Option<BackfilledParts>> {
+        query(&self.pool, REPO_LABEL, "backfill_one", async |conn| {
+            backfill(conn, std::slice::from_ref(fetched), false).await
         })
         .await
+        .map(|mut parts| parts.pop())
     }
+}
+
+async fn backfill(
+    conn: &mut AsyncPgConnection,
+    fetched: &[TxBackfill],
+    skip_locked: bool,
+) -> Result<Vec<BackfilledParts>, diesel::result::Error> {
+    let txids: Vec<&str> = fetched.iter().map(|tx| tx.txid.as_str()).collect();
+    // unnest cannot take arrays of different lengths as rows, so each travels joined
+    let parents: Vec<Option<String>> = fetched
+        .iter()
+        .map(|tx| {
+            tx.parents_and_weight
+                .as_ref()
+                .map(|(parents, _)| parents.join(","))
+        })
+        .collect();
+    let weights: Vec<Option<i64>> = fetched
+        .iter()
+        .map(|tx| tx.parents_and_weight.as_ref().map(|&(_, weight)| weight))
+        .collect();
+    let fees: Vec<Option<i64>> = fetched.iter().map(|tx| tx.fee).collect();
+
+    let lock_clause = if skip_locked { "SKIP LOCKED" } else { "" };
+    // grouped because one batch can carry a txid twice, each with a different part
+    diesel::sql_query(format!(
+        "WITH fetched AS ( \
+             SELECT txid, max(parents) AS parents, max(weight) AS weight, max(fee) AS fee \
+               FROM unnest($1, $2, $3, $4) AS f(txid, parents, weight, fee) \
+              GROUP BY txid \
+         ), owed AS ( \
+             SELECT t.txid, f.parents, f.weight, f.fee, \
+                    f.weight IS NOT NULL AND (t.input_txids IS NULL OR t.weight = 0) \
+                        AS fills_raw, \
+                    f.fee IS NOT NULL AND t.fee IS NULL AS fills_fee \
+               FROM fetched f JOIN transactions t ON t.txid = f.txid \
+                FOR NO KEY UPDATE OF t {lock_clause} \
+         ), filled AS ( \
+             UPDATE transactions t \
+                SET input_txids = CASE WHEN o.fills_raw \
+                        THEN string_to_array(o.parents, ',') ELSE t.input_txids END, \
+                    weight = CASE WHEN o.fills_raw THEN o.weight ELSE t.weight END, \
+                    fee = CASE WHEN o.fills_fee THEN o.fee ELSE t.fee END \
+               FROM owed o \
+              WHERE t.txid = o.txid AND (o.fills_raw OR o.fills_fee) \
+         ) \
+         SELECT txid, fills_raw AS parents_and_weight, fills_fee AS fee FROM owed"
+    ))
+    .bind::<Array<Text>, _>(txids)
+    .bind::<Array<Nullable<Text>>, _>(parents)
+    .bind::<Array<Nullable<BigInt>>, _>(weights)
+    .bind::<Array<Nullable<BigInt>>, _>(fees)
+    .load(conn)
+    .await
 }

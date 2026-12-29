@@ -4,7 +4,7 @@ use api::db::models::{BackfillNeeds, Transaction};
 use api::infra::deps::Deps;
 use api::services::tx_backfill::{BackfillRequest, TxBackfillConsumer, TxBackfillQueue};
 use testkit::deps::deps;
-use testkit::fixtures::{MempoolEntryFixture, TX_FEE, TX_WEIGHT, TxFixture};
+use testkit::fixtures::{MempoolEntryFixture, TX_FEE, TX_WEIGHT, TxFixture, seed_txs};
 use testkit::metrics::{assert_no_series, assert_series, local_recorder};
 use testkit::mocks::MockTransactionRetriever;
 use testkit::postgres::isolated_pool;
@@ -75,7 +75,7 @@ async fn consume_backfills_a_queued_hollow_row_in_one_round_trip() {
     assert_eq!(row.weight, 564);
     assert_eq!(row.fee, Some(TX_FEE));
     assert!(row.is_complete());
-    assert_eq!(mock.batches_fetched(), vec!["txa".to_string()]);
+    assert_eq!(mock.batches_fetched(), [["txa"]]);
 
     let rendered = handle.render();
     assert_series(&rendered, r#"tx_backfill_total{stage="raw"} 1"#);
@@ -115,7 +115,7 @@ async fn consume_leaves_row_untouched_when_it_already_has_parents() {
     consumer.consume(rx, shutdown).await;
     drop(guard);
 
-    // the guards in `backfill_raw` and `backfill_fee` make the late writes no-ops
+    // the guards in the backfill make the late writes no-ops
     let row = stored_tx(&deps.repos.transaction, "txd").await;
     assert_eq!(row.input_txids, Some(vec!["already-known".to_string()]));
     assert_eq!(row.fee, Some(TX_FEE));
@@ -125,7 +125,8 @@ async fn consume_leaves_row_untouched_when_it_already_has_parents() {
 #[tokio::test]
 async fn consume_drains_the_full_backlog_buffered_before_shutdown() {
     let pool = isolated_pool().await;
-    let deps = deps(pool.clone()).with_transaction_retriever(MockTransactionRetriever::default());
+    let mock = MockTransactionRetriever::default();
+    let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
     let seed: Vec<_> = ["a", "b", "c"]
         .iter()
         .map(|txid| TxFixture::new(txid).build())
@@ -153,6 +154,7 @@ async fn consume_drains_the_full_backlog_buffered_before_shutdown() {
     shutdown.notify_one();
     consumer.consume(rx, shutdown).await;
 
+    assert_eq!(mock.batches_fetched(), [["a", "b", "c"]]);
     for txid in ["a", "b", "c"] {
         let row = stored_tx(&deps.repos.transaction, txid).await;
         assert_eq!(row.input_txids, Some(vec![format!("parent-of-{txid}")]));
@@ -486,6 +488,38 @@ async fn consume_retries_a_failed_fee_without_refetching_the_raw_tx() {
         "the raw tx's write survives the fee failing"
     );
     assert_eq!(row.fee, None);
+}
+
+#[tokio::test]
+async fn consume_pairs_each_reply_with_its_tx_when_they_need_different_parts() {
+    let pool = isolated_pool().await;
+    let mock = MockTransactionRetriever::entry_not_found_for(["gone".to_string()]);
+    let deps = deps(pool.clone()).with_transaction_retriever(mock.clone());
+    let requests = [
+        ("raw", BackfillNeeds::RAW_ONLY),
+        ("gone", BackfillNeeds::FEE_ONLY),
+        ("both", BackfillNeeds::ALL),
+    ];
+    seed_txs(&deps.repos.transaction, &requests.map(|(txid, _)| txid)).await;
+
+    let (queue, rx, consumer) = consumer_for(&deps);
+    for (txid, needs) in requests {
+        queue.enqueue(txid.to_string(), needs);
+    }
+    let shutdown = Arc::new(Notify::new());
+    shutdown.notify_one();
+    consumer.consume(rx, shutdown).await;
+
+    assert_eq!(mock.batches_fetched().len(), 1);
+    for (txid, has_parents, fee) in [
+        ("raw", true, None),
+        ("gone", false, None),
+        ("both", true, Some(TX_FEE)),
+    ] {
+        let row = stored_tx(&deps.repos.transaction, txid).await;
+        let parents = has_parents.then(|| vec![format!("parent-of-{txid}")]);
+        assert_eq!((row.input_txids, row.fee), (parents, fee), "{txid}");
+    }
 }
 
 // endregion: consumer

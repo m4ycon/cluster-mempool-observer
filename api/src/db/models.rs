@@ -138,6 +138,25 @@ impl BackfillNeeds {
         }
     }
 }
+
+/// What the node answered about one row, to fill whatever the row still lacks.
+#[derive(Debug, Clone)]
+pub struct TxBackfill {
+    pub txid: String,
+    pub parents_and_weight: Option<(Vec<String>, i64)>,
+    pub fee: Option<i64>,
+}
+
+/// The parts a [`TxBackfill`] filled. A part the row already had is `false`.
+#[derive(Debug, Clone, PartialEq, Eq, QueryableByName)]
+pub struct BackfilledParts {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub txid: String,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    pub parents_and_weight: bool,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    pub fee: bool,
+}
 // endregion: transactions
 
 // region: mempool_deltas

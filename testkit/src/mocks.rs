@@ -7,7 +7,7 @@ use shared::models::{
     ClusterChunk, GetBlockModel, GetMempoolClusterModel, GetNetworkInfoModel,
     GetRawTransactionModel, MempoolEntrySummary,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
@@ -129,7 +129,7 @@ pub struct MockTransactionRetriever {
     not_found_for: Arc<Vec<String>>,
     invalid_for: Arc<Vec<String>>,
     entries_fetched: Arc<Mutex<Vec<String>>>,
-    batches_fetched: Arc<Mutex<Vec<String>>>,
+    batches_fetched: Arc<Mutex<Vec<Vec<String>>>>,
     entry_fail_for: Arc<Vec<String>>,
     entry_not_found_for: Arc<Vec<String>>,
 }
@@ -190,10 +190,9 @@ impl MockTransactionRetriever {
         ids
     }
 
-    pub fn batches_fetched(&self) -> Vec<String> {
-        let mut ids = self.batches_fetched.lock().unwrap().clone();
-        ids.sort();
-        ids
+    /// The txids of each round trip, in the order they were made.
+    pub fn batches_fetched(&self) -> Vec<Vec<String>> {
+        self.batches_fetched.lock().unwrap().clone()
     }
 }
 
@@ -240,18 +239,33 @@ impl TransactionRetriever for MockTransactionRetriever {
         Ok(MempoolEntryFixture::new(txid).build())
     }
 
-    async fn get_raw_transaction_and_mempool_entry(
+    async fn get_raw_transactions_and_mempool_entries(
         &self,
-        txid: &str,
+        raw_txids: &[&str],
+        entry_txids: &[&str],
     ) -> (
-        Result<GetRawTransactionModel, ObserverError>,
-        Result<MempoolEntrySummary, ObserverError>,
+        Vec<Result<GetRawTransactionModel, ObserverError>>,
+        Vec<Result<MempoolEntrySummary, ObserverError>>,
     ) {
-        self.batches_fetched.lock().unwrap().push(txid.to_string());
-        (
-            self.get_raw_transaction(txid).await,
-            self.get_mempool_entry(txid).await,
-        )
+        let asked: BTreeSet<String> = raw_txids
+            .iter()
+            .chain(entry_txids)
+            .map(|txid| txid.to_string())
+            .collect();
+        self.batches_fetched
+            .lock()
+            .unwrap()
+            .push(asked.into_iter().collect());
+
+        let mut raws = Vec::new();
+        for txid in raw_txids {
+            raws.push(self.get_raw_transaction(txid).await);
+        }
+        let mut entries = Vec::new();
+        for txid in entry_txids {
+            entries.push(self.get_mempool_entry(txid).await);
+        }
+        (raws, entries)
     }
 }
 
