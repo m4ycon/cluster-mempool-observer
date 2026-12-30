@@ -105,6 +105,8 @@ data/logs/postgres   Postgres server logs, one per day
 data/logs/node       bitcoind debug.log, rotated daily and kept 30 days, with NODE_ENABLED
 ```
 
+`HOST_DATA_DIR` in `.env` puts `data/` somewhere else. Stop the stack before moving an existing one: a container that does not find its folder starts on an empty one.
+
 ### Docker-only env vars
 
 Everything comes from the repo-root `.env`. Container-internal ports are fixed constants; these only control what reaches the host.
@@ -117,6 +119,7 @@ Everything comes from the repo-root `.env`. Container-internal ports are fixed c
 | `PROMETHEUS_PORT`, `GRAFANA_PORT` | observability |
 | `NODE_RPC_PORT`, `NODE_ZMQ_PORT`, `NODE_ZMQ_SEQUENCE_PORT` | node RPC, and its hashblock and sequence streams |
 | `NODE_PRUNE_MB` | node's on-disk block budget |
+| `HOST_DATA_DIR` | where the containers keep their state, `./data` by default |
 | `DB_EXTERNAL_PORT`, `DB_RO_USER`, `DB_RO_PASSWORD` | external read-only access to the db, prod only -- see [External database access](#external-database-access) |
 | `COMPOSE_PROFILES` | which optional containers start -- see below |
 

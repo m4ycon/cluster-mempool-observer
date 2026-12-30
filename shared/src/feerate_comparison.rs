@@ -152,7 +152,7 @@ impl DiagramComparison {
     /// `amount` (missing or extra) over the node's total, so extra can pass 1.
     /// `None` for an empty node diagram.
     pub fn share_of_node(amount: u64, node_total: u64) -> Option<f64> {
-        (node_total > 0).then(|| amount as f64 / node_total as f64)
+        (node_total > 0).then_some(amount as f64 / node_total as f64)
     }
 }
 
