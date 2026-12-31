@@ -10,7 +10,10 @@ mod transaction;
 
 pub use block::BlockRepository;
 pub use cluster::ClusterRepository;
-pub use cluster_membership::{ClusterClosedAt, ClusterMembershipRepository, ClusterVersionUpdate};
+pub use cluster_membership::{
+    ClusterClosedAt, ClusterClosure, ClusterMembershipRepository, ClusterReplacement,
+    ClusterVersionUpdate, ClusterWrites,
+};
 pub use counter_sample::CounterSampleRepository;
 pub use gauge_sample::{GaugeSampleRepository, NATIVE_RESOLUTION_SECS};
 pub use mempool_delta::MempoolDeltaRepository;

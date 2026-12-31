@@ -1,8 +1,8 @@
 use crate::db::models::{Cluster, ClusterStatus, NewCluster, Transaction};
 use crate::db::repositories::RepoResult;
 use crate::db::{
-    ClusterClosedAt, ClusterMembershipRepository, ClusterRepository, ClusterVersionUpdate,
-    FlushOutcome, TransactionRepository,
+    ClusterClosure, ClusterMembershipRepository, ClusterReplacement, ClusterRepository,
+    ClusterVersionUpdate, ClusterWrites, FlushOutcome, TransactionRepository,
 };
 use crate::error::ApiError;
 use crate::services::cluster_delta::ClusterDeltaService;
@@ -25,6 +25,10 @@ const CLUSTER_CONFIRM_MINED_SECONDS: &str = "cluster_confirm_mined_seconds";
 
 /// Breakdown of the `reconcile` stage.
 const CLUSTER_CONFIRM_MINED_STAGE_SECONDS: &str = "cluster_confirm_mined_stage_seconds";
+
+/// The node answers a batch in sequence, so this bounds how long one can take
+/// against the RPC client's timeout, and how old a reply is when written.
+const CLUSTERS_PER_ROUND: usize = 100;
 
 /// Clusters a block's reconcile handled, by whether the block mined all of
 /// their members (`full`) or only some (`partial`).
@@ -130,8 +134,9 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     }
 
     pub async fn sync_clusters_for(&self, candidate_txids: &[String], evicted_txids: &[String]) {
+        let fetch = self.fetch_clusters(candidate_txids, evicted_txids).await;
         self.sync_clusters(
-            candidate_txids,
+            fetch,
             &[],
             evicted_txids,
             TxEventTimes::new(self.mempool_ledger.clone()),
@@ -141,12 +146,12 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
 
     pub async fn sync_clusters_after_flush(
         &self,
-        added_txids: &[String],
+        fetch: ClusterFetch,
         outcome: &FlushOutcome,
         last_observed_at: TxTimes,
     ) {
         self.sync_clusters(
-            added_txids,
+            fetch,
             &outcome.confirmed,
             &outcome.evicted,
             TxEventTimes::after_flush(last_observed_at, self.mempool_ledger.clone()),
@@ -154,9 +159,40 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         .await;
     }
 
+    /// Asks the node about the txs a flush added, and about what is left of the
+    /// clusters it removed txs from. Writes nothing, so it can run beside the
+    /// flush.
+    pub async fn fetch_clusters(
+        &self,
+        added_txids: &[String],
+        removed_txids: &[String],
+    ) -> ClusterFetch {
+        let mut groups = Vec::new();
+        if !removed_txids.is_empty() {
+            groups = self.find_shrunk(removed_txids).await.survivors;
+        }
+        groups.extend(added_txids.iter().map(|txid| vec![txid.clone()]));
+        if groups.is_empty() {
+            return ClusterFetch::default();
+        }
+
+        // a tx that left and came back in the same flush is in the mempool
+        let mut out_of_mempool: HashSet<String> = removed_txids.iter().cloned().collect();
+        for txid in added_txids {
+            out_of_mempool.remove(txid);
+        }
+
+        timed_async_with(
+            CLUSTER_SYNC_SECONDS,
+            &[("stage", "ask")],
+            self.fetch_first_round(groups, out_of_mempool),
+        )
+        .await
+    }
+
     async fn sync_clusters(
         &self,
-        candidate_txids: &[String],
+        fetch: ClusterFetch,
         confirmed_txids: &[String],
         evicted_txids: &[String],
         mut event_times: TxEventTimes,
@@ -174,23 +210,31 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
             );
         }
 
+        let mut emptied: Vec<EmptiedCluster> = Vec::new();
         if !evicted_txids.is_empty() {
-            changes.merge(
-                timed_async_with(
-                    CLUSTER_SYNC_SECONDS,
-                    &[("stage", "evicted")],
-                    self.handle_evicted(evicted_txids, &mut event_times),
-                )
-                .await,
-            );
+            // Of what the flush removed, only the evicted txs close a cluster
+            // here: the block closes those of the mined ones.
+            emptied = timed_async_with(
+                CLUSTER_SYNC_SECONDS,
+                &[("stage", "evicted")],
+                self.find_shrunk(evicted_txids),
+            )
+            .await
+            .emptied
+            .into_iter()
+            .map(|cluster| EmptiedCluster {
+                stamp: event_times.stamp(&[], std::slice::from_ref(&cluster)),
+                cluster,
+            })
+            .collect();
         }
 
-        if !candidate_txids.is_empty() {
+        if !fetch.is_empty() || !emptied.is_empty() {
             changes.merge(
                 timed_async_with(
                     CLUSTER_SYNC_SECONDS,
                     &[("stage", "candidates")],
-                    self.handle_candidates(candidate_txids, &mut event_times),
+                    self.handle_fetched(fetch, emptied, &mut event_times),
                 )
                 .await,
             );
@@ -208,7 +252,7 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         .await;
     }
 
-    /// Fetches and persists the clusters that the given candidate txids belong to.
+    /// Writes the clusters of `fetch`, round by round, until none is left to fetch.
     ///
     /// Runs as a work queue instead of a plain loop: an upsert can detach txs
     /// that the node no longer groups here, and every unconfirmed tx must end up
@@ -216,35 +260,86 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
     /// tells us where they belong now. This terminates because the cluster the
     /// node reports for a detached tx cannot detach anyone else - the tx already
     /// left its previous group.
-    async fn handle_candidates(
+    ///
+    /// The `emptied` clusters close along with the first round's writes.
+    async fn handle_fetched(
         &self,
-        candidate_txids: &[String],
-        event_times: &mut TxEventTimes,
-    ) -> ClusterDeltaSet {
-        self.handle_candidates_covering(candidate_txids, HashSet::new(), event_times)
-            .await
-    }
-
-    /// Same as [`Self::handle_candidates`], but seeded with txids already known
-    /// to be out of the mempool, so the queue never spends an RPC call asking
-    /// the node about them.
-    async fn handle_candidates_covering(
-        &self,
-        candidate_txids: &[String],
-        mut out_of_mempool: HashSet<String>,
+        mut fetch: ClusterFetch,
+        mut emptied: Vec<EmptiedCluster>,
         event_times: &mut TxEventTimes,
     ) -> ClusterDeltaSet {
         let mut changes = ClusterDeltaSet::default();
-        let mut pending: VecDeque<String> = candidate_txids.iter().cloned().collect();
-        // goal of this map is to batch insert the txids, less expensive, it's expected to be many singletons
-        let mut fresh_singletons: HashMap<String, (NewCluster, Stamp)> = HashMap::new();
+        while !fetch.is_empty() || !emptied.is_empty() {
+            let outcome = self
+                .write_round(&fetch.clusters, std::mem::take(&mut emptied), event_times)
+                .await;
+            changes.merge(outcome.changes);
+            if !outcome.detached.is_empty() {
+                fetch.pending.push_back(outcome.detached);
+            }
+            fetch.clusters = self
+                .fetch_round(&mut fetch.pending, &mut fetch.out_of_mempool)
+                .await;
+        }
+        changes
+    }
 
-        while let Some(txid) = pending.pop_front() {
+    /// Asks the node about the first round of `groups`.
+    ///
+    /// Each group holds txids that were last in one cluster, so that a round
+    /// does not ask about the same cluster many times. The txids known to be out
+    /// of the mempool are never asked about.
+    async fn fetch_first_round(
+        &self,
+        groups: impl IntoIterator<Item = Vec<String>>,
+        mut out_of_mempool: HashSet<String>,
+    ) -> ClusterFetch {
+        let mut pending: VecDeque<Vec<String>> = groups.into_iter().collect();
+        let clusters = self.fetch_round(&mut pending, &mut out_of_mempool).await;
+        ClusterFetch {
+            clusters,
+            pending,
+            out_of_mempool,
+        }
+    }
+
+    /// Asks the node about one tx of each queued group, in one batch. No tx is
+    /// in two of the clusters returned.
+    ///
+    /// The txs of a group that its answer did not cover are queued again as two
+    /// groups, so a cluster that broke into many takes few rounds, and one that
+    /// is still whole is asked about once.
+    async fn fetch_round(
+        &self,
+        pending: &mut VecDeque<Vec<String>>,
+        out_of_mempool: &mut HashSet<String>,
+    ) -> Vec<GetMempoolClusterModel> {
+        let mut asked: Vec<String> = Vec::new();
+        let mut unasked: Vec<Vec<String>> = Vec::new();
+        while asked.len() < CLUSTERS_PER_ROUND {
+            let Some(mut group) = pending.pop_front() else {
+                break;
+            };
+            group.retain(|txid| !out_of_mempool.contains(txid));
+            if group.is_empty() {
+                continue;
+            }
+            asked.push(group.remove(0));
+            unasked.push(group);
+        }
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let replies = self.cluster_retriever.get_mempool_clusters(&asked).await;
+
+        let mut clusters: Vec<GetMempoolClusterModel> = Vec::new();
+        let mut in_round: HashSet<String> = HashSet::new();
+        for (txid, reply) in asked.into_iter().zip(replies) {
             if out_of_mempool.contains(&txid) {
                 continue;
             }
 
-            let cluster = match self.cluster_retriever.get_mempool_cluster(&txid).await {
+            let cluster = match reply {
                 Ok(cluster) => cluster,
                 // Not a removal to journal: this answer cannot tell a mined tx
                 // from an evicted one, and it can come before the block's own
@@ -263,66 +358,72 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                 out_of_mempool.insert(txid);
                 continue;
             }
-            out_of_mempool.extend(txids.iter().cloned());
-            // the node just answered with this group, so every member is
-            // proven resident right now, regardless of how it was discovered
-            self.mempool_ledger.assert_present(&txids);
-
-            let existing_ids = match self
-                .cluster_repository
-                .find_active_ids_by_txids(&txids)
-                .await
-            {
-                Ok(ids) => ids,
-                Err(e) => {
-                    tracing::error!("failed to look up existing clusters: {e}");
-                    continue;
-                }
-            };
-
-            if existing_ids.is_empty() && txids.len() == 1 {
-                let stamp = event_times.stamp(&txids, &[]);
-                fresh_singletons.insert(txids[0].clone(), (new_cluster(&cluster, stamp), stamp));
+            // the mempool changed between the two replies, so ask again
+            if txids.iter().any(|txid| in_round.contains(txid)) {
+                pending.push_back(vec![txid]);
                 continue;
             }
+            out_of_mempool.extend(txids.iter().cloned());
+            in_round.extend(txids);
+            clusters.push(cluster);
+        }
+        self.admit_unseen_members(&clusters);
 
-            // the node grew a group past a buffered singleton, ensure we don't try to insert it as a new cluster
-            for txid in &txids {
-                fresh_singletons.remove(txid);
-            }
+        for mut group in unasked {
+            group.retain(|txid| !out_of_mempool.contains(txid));
+            let half = group.split_off(group.len().div_ceil(2));
+            pending.extend([group, half].into_iter().filter(|group| !group.is_empty()));
+        }
+        clusters
+    }
 
-            let outcome = self.upsert(cluster, existing_ids, event_times).await;
-            changes.merge(outcome.changes);
-            pending.extend(
-                outcome
-                    .detached
-                    .into_iter()
-                    .filter(|txid| !out_of_mempool.contains(txid)),
+    /// The node can group a tx before its own message reaches the ledger, or
+    /// after that message was lost. What the journal still holds about a tx can
+    /// be newer than the node's answer, so it stands.
+    fn admit_unseen_members(&self, clusters: &[GetMempoolClusterModel]) {
+        let mut members: Vec<String> = clusters
+            .iter()
+            .flat_map(|cluster| cluster.txids().cloned())
+            .collect();
+        let pending_to_flush = self.mempool_ledger.last_observed_at(&members);
+        members.retain(|txid| !pending_to_flush.contains_key(txid));
+        self.mempool_ledger.assert_present(&members);
+    }
+
+    /// Closes the emptied clusters and writes those of one round, no two of
+    /// which share a tx, all together. If that fails, each cluster is written on
+    /// its own, so a bad one does not take the others with it.
+    async fn write_round(
+        &self,
+        clusters: &[GetMempoolClusterModel],
+        emptied: Vec<EmptiedCluster>,
+        event_times: &mut TxEventTimes,
+    ) -> UpsertOutcome {
+        let mut outcome = UpsertOutcome::default();
+        if clusters.is_empty() && emptied.is_empty() {
+            return outcome;
+        }
+        match self.upsert_many(clusters, &emptied, event_times).await {
+            Ok(Some(written)) => return written,
+            Ok(None) => tracing::warn!("clusters changed under a round of {}", clusters.len()),
+            Err(e) => tracing::error!("failed to write {} clusters: {e}", clusters.len()),
+        }
+        let alone = emptied
+            .iter()
+            .map(|emptied| (&[][..], std::slice::from_ref(emptied)))
+            .chain(
+                clusters
+                    .iter()
+                    .map(|cluster| (std::slice::from_ref(cluster), &[][..])),
             );
-        }
-
-        // batch-insert the singletons that never merged with anything else, to avoid opening a transaction per cluster
-        if !fresh_singletons.is_empty() {
-            let (batch, stamps): (Vec<NewCluster>, Vec<Stamp>) =
-                fresh_singletons.into_values().unzip();
-            match self
-                .cluster_membership_repository
-                .insert_many_with_members(&batch)
-                .await
-            {
-                Ok(rows) => {
-                    for row in &rows {
-                        changes.mark_upserted(row);
-                    }
-                    for stamp in stamps {
-                        stamp.record_write("insert");
-                    }
-                }
-                Err(e) => tracing::error!("failed to insert {} new clusters: {e}", batch.len()),
+        for (cluster, emptied) in alone {
+            match self.upsert_many(cluster, emptied, event_times).await {
+                Ok(Some(written)) => outcome.merge(written),
+                Ok(None) => tracing::error!("a cluster changed again under its own write"),
+                Err(e) => tracing::error!("failed to write a cluster on its own: {e}"),
             }
         }
-
-        changes
+        outcome
     }
 
     pub async fn confirm_mined(
@@ -423,10 +524,13 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
                         event_times.record_left(&trim.pending, left_at);
                     }
                     // let sync handle possible existing clusters for the still-pending txs
-                    let pending: Vec<String> =
-                        trims.into_iter().flat_map(|trim| trim.pending).collect();
+                    let pending = trims.into_iter().map(|trim| trim.pending);
                     let sync_changes = partial_resync
-                        .time(self.handle_candidates(&pending, &mut event_times))
+                        .time(async {
+                            let fetch = self.fetch_first_round(pending, HashSet::new()).await;
+                            self.handle_fetched(fetch, Vec::new(), &mut event_times)
+                                .await
+                        })
                         .await;
                     changes.merge(sync_changes);
                 }
@@ -529,209 +633,88 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         changes
     }
 
-    /// Closes the clusters that mempool eviction emptied out, and re-syncs the
-    /// survivors of the ones that only shrank.
-    async fn handle_evicted(
-        &self,
-        evicted_txids: &[String],
-        event_times: &mut TxEventTimes,
-    ) -> ClusterDeltaSet {
-        let mut changes = ClusterDeltaSet::default();
-        if evicted_txids.is_empty() {
-            return changes;
-        }
-
-        let cluster_ids = match self
+    /// The clusters that the removed txs left empty, and the survivors of each
+    /// one that only shrank.
+    async fn find_shrunk(&self, removed_txids: &[String]) -> ShrunkClusters {
+        let clusters = match self
             .cluster_repository
-            .find_active_ids_by_txids(evicted_txids)
+            .find_active_by_txids(removed_txids)
             .await
         {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::error!("failed to look up clusters for evicted txs: {e}");
-                return changes;
-            }
-        };
-        if cluster_ids.is_empty() {
-            return changes;
-        }
-
-        let clusters = match self.cluster_repository.find_by_ids(&cluster_ids).await {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::error!("failed to load evicted clusters: {e}");
-                return changes;
+                tracing::error!("failed to look up clusters for removed txs: {e}");
+                return ShrunkClusters::default();
             }
         };
-
-        let evicted: HashSet<String> = evicted_txids.iter().cloned().collect();
+        let removed: HashSet<String> = removed_txids.iter().cloned().collect();
         // A cluster's members can leave across several flushes, so this batch
         // alone cannot tell whether anyone is left; the ledger can.
-        let (emptied, survivors) = self.mempool_ledger.with_live(|live| {
-            let mut emptied: Vec<&Cluster> = Vec::new();
-            let mut survivors: Vec<String> = Vec::new();
-            for cluster in &clusters {
+        self.mempool_ledger.with_live(|live| {
+            let mut emptied: Vec<Cluster> = Vec::new();
+            let mut survivors: Vec<Vec<String>> = Vec::new();
+            for cluster in clusters {
                 if cluster.status != ClusterStatus::Active {
                     continue;
                 }
-                if !cluster.txids().any(|txid| evicted.contains(txid)) {
+                if !cluster.txids().any(|txid| removed.contains(txid)) {
                     continue;
                 }
                 let remaining: Vec<String> = cluster
                     .txids()
-                    .filter(|txid| !evicted.contains(*txid) && live.contains(*txid))
+                    .filter(|txid| !removed.contains(*txid) && live.contains(*txid))
                     .cloned()
                     .collect();
 
                 if remaining.is_empty() {
                     emptied.push(cluster);
                 } else {
-                    survivors.extend(remaining);
+                    survivors.push(remaining);
                 }
             }
-            (emptied, survivors)
-        });
-
-        if !emptied.is_empty() {
-            let stamps: Vec<(i64, Stamp)> = emptied
-                .iter()
-                .map(|cluster| {
-                    (
-                        cluster.id,
-                        event_times.stamp(&[], std::slice::from_ref(*cluster)),
-                    )
-                })
-                .collect();
-            let closings: Vec<ClusterClosedAt> =
-                stamps.iter().map(|(id, stamp)| (*id, stamp.at)).collect();
-            match self
-                .cluster_membership_repository
-                .mark_evicted(&closings)
-                .await
-            {
-                Ok(_) => {
-                    for (id, stamp) in stamps {
-                        changes.mark_removed(id);
-                        stamp.record_write("close");
-                    }
-                }
-                Err(e) => tracing::error!("failed to close emptied clusters: {e}"),
-            }
-        }
-
-        if !survivors.is_empty() {
-            changes.merge(
-                self.handle_candidates_covering(&survivors, evicted, event_times)
-                    .await,
-            );
-        }
-        changes
+            ShrunkClusters { emptied, survivors }
+        })
     }
 
-    /// Inserts a new cluster or updates the existing one(s) covering this group.
-    ///
-    /// `existing_ids` comes from the caller, which already looked it up to pick
-    /// between this path and the batched insert.
-    async fn upsert(
+    /// Inserts a new cluster or updates the existing one(s) covering each group,
+    /// and closes the emptied ones: all of them, or none. `None` when a stored
+    /// cluster changed between the lookup and the write.
+    async fn upsert_many(
         &self,
-        cluster: GetMempoolClusterModel,
-        existing_ids: Vec<i64>,
+        clusters: &[GetMempoolClusterModel],
+        emptied: &[EmptiedCluster],
         event_times: &mut TxEventTimes,
-    ) -> UpsertOutcome {
-        let mut changes = ClusterDeltaSet::default();
-        let txids: Vec<String> = cluster.txids().cloned().collect();
-        let mut detached: Vec<String> = Vec::new();
-        let updated = if existing_ids.is_empty() {
-            // no existing cluster, insert a new one
-            let stamp = event_times.stamp(&txids, &[]);
-            match self
-                .cluster_membership_repository
-                .insert_with_members(&new_cluster(&cluster, stamp))
-                .await
-            {
-                Ok(row) => {
-                    stamp.record_write("insert");
-                    row
-                }
-                Err(e) => {
-                    tracing::error!("failed to insert cluster: {e}");
-                    return UpsertOutcome::untouched(changes);
-                }
-            }
-        } else {
-            // existing cluster(s) exist, merge them into one and update it
-            let existing = match self.cluster_repository.find_by_ids(&existing_ids).await {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::error!("failed to load existing clusters: {e}");
-                    return UpsertOutcome::untouched(changes);
-                }
-            };
-            let Some(keep) = existing.iter().min_by_key(|c| c.first_seen_at) else {
-                return UpsertOutcome::untouched(changes);
-            };
+    ) -> RepoResult<Option<UpsertOutcome>> {
+        let txids: Vec<String> = clusters
+            .iter()
+            .flat_map(|cluster| cluster.txids().cloned())
+            .collect();
+        let stored = self.cluster_repository.find_active_by_txids(&txids).await?;
+        let plan = UpsertPlan::new(clusters, stored, emptied, event_times);
+        if plan.writes_nothing() {
+            return Ok(Some(plan.into_outcome(&[])));
+        }
 
-            // members of the old cluster(s) that the node no longer groups here:
-            // they are about to be unlinked and need a cluster of their own
-            let members: HashSet<&String> = txids.iter().collect();
-            detached = existing
-                .iter()
-                .flat_map(|c| c.txids())
-                .filter(|txid| !members.contains(*txid))
-                .cloned()
-                .collect();
-
-            // one instant for the keeper's new version and every merged close,
-            // so no member is in two clusters in between
-            let stamp = event_times.stamp(&txids, &existing);
-            event_times.record_left(&detached, stamp.at);
-
-            let keep_id = keep.id;
-            let keep_version = keep.version;
-            let clusters_to_remove: Vec<i64> = existing
-                .iter()
-                .map(|c| c.id)
-                .filter(|id| *id != keep_id)
-                .collect();
-            if !clusters_to_remove.is_empty() {
-                if let Err(e) = self
-                    .cluster_membership_repository
-                    .mark_merged(&clusters_to_remove, stamp.at)
-                    .await
-                {
-                    tracing::error!("failed to close merged clusters: {e}");
-                    return UpsertOutcome::untouched(changes);
-                }
-                for removed in &clusters_to_remove {
-                    changes.mark_removed(*removed);
-                }
-            }
-
-            match self
-                .cluster_membership_repository
-                .replace_chunks(ClusterVersionUpdate {
-                    cluster_id: keep_id,
-                    chunks: &cluster.chunks,
-                    created_at: stamp.at,
-                })
-                .await
-            {
-                Ok(row) => {
-                    if row.version != keep_version {
-                        stamp.record_write("version");
-                    }
-                    row
-                }
-                Err(e) => {
-                    tracing::error!("failed to update cluster: {e}");
-                    // close_many may already have unlinked txs; re-queue them
-                    return UpsertOutcome { changes, detached };
-                }
-            }
+        let replaced: Vec<ClusterReplacement> = plan
+            .regrouped
+            .iter()
+            .map(Regrouped::as_replacement)
+            .collect();
+        let closed: Vec<ClusterClosure> = plan.closures().collect();
+        let Some(written) = self
+            .cluster_membership_repository
+            .write_many(&ClusterWrites {
+                new: &plan.new,
+                replaced: &replaced,
+                closed: &closed,
+            })
+            .await?
+        else {
+            return Ok(None);
         };
 
-        changes.mark_upserted(&updated);
-        UpsertOutcome { changes, detached }
+        plan.record_writes();
+        Ok(Some(plan.into_outcome(&written)))
     }
 
     /// Hands the post-mutation state of the touched clusters, plus the removed
@@ -740,6 +723,21 @@ impl<CR: ClusterRetriever> ClusterService<CR> {
         self.cluster_delta_service
             .publish(changes.upserted.into_values(), changes.removed)
             .await;
+    }
+}
+
+/// Clusters being fetched from the node.
+#[derive(Default)]
+pub struct ClusterFetch {
+    clusters: Vec<GetMempoolClusterModel>,
+    /// The groups of txids still to ask about.
+    pending: VecDeque<Vec<String>>,
+    out_of_mempool: HashSet<String>,
+}
+
+impl ClusterFetch {
+    fn is_empty(&self) -> bool {
+        self.clusters.is_empty() && self.pending.is_empty()
     }
 }
 
@@ -1029,19 +1027,236 @@ impl StageClock {
     }
 }
 
-/// Result of one `upsert`: the clusters it touched, plus the txids it unlinked
+#[derive(Default)]
+struct ShrunkClusters {
+    emptied: Vec<Cluster>,
+    survivors: Vec<Vec<String>>,
+}
+
+struct EmptiedCluster {
+    cluster: Cluster,
+    stamp: Stamp,
+}
+
+impl EmptiedCluster {
+    fn as_closure(&self) -> ClusterClosure<'_> {
+        ClusterClosure {
+            current: &self.cluster,
+            status: ClusterStatus::Evicted,
+            closed_at: self.stamp.at,
+        }
+    }
+}
+
+struct UpsertPlan<'a> {
+    unchanged: Vec<Cluster>,
+    new: Vec<NewCluster>,
+    new_stamps: Vec<Stamp>,
+    regrouped: Vec<Regrouped<'a>>,
+    emptied: &'a [EmptiedCluster],
+}
+
+impl<'a> UpsertPlan<'a> {
+    fn new(
+        clusters: &'a [GetMempoolClusterModel],
+        stored: Vec<Cluster>,
+        emptied: &'a [EmptiedCluster],
+        event_times: &mut TxEventTimes,
+    ) -> Self {
+        let mut plan = Self {
+            unchanged: Vec::new(),
+            new: Vec::new(),
+            new_stamps: Vec::new(),
+            regrouped: Vec::new(),
+            emptied,
+        };
+        let mut unclaimed = UnclaimedClusters::new(stored, emptied);
+
+        for cluster in clusters {
+            let txids: Vec<String> = cluster.txids().cloned().collect();
+            let existing = unclaimed.claim(&txids);
+
+            match existing.as_slice() {
+                [] => {
+                    let stamp = event_times.stamp(&txids, &[]);
+                    plan.new.push(new_cluster(cluster, stamp));
+                    plan.new_stamps.push(stamp);
+                }
+                [only] if only.chunks == cluster.chunks => plan.unchanged.extend(existing),
+                _ => {
+                    let group = Regrouped::new(&cluster.chunks, &txids, existing, event_times);
+                    // a later group can take in what this one let go
+                    event_times.record_left(&group.detached, group.stamp.at);
+                    plan.regrouped.push(group);
+                }
+            }
+        }
+
+        plan
+    }
+
+    fn writes_nothing(&self) -> bool {
+        self.new.is_empty() && self.regrouped.is_empty() && self.emptied.is_empty()
+    }
+
+    fn closures(&self) -> impl Iterator<Item = ClusterClosure<'_>> {
+        let merged = self.regrouped.iter().flat_map(Regrouped::merged_closures);
+
+        self.emptied
+            .iter()
+            .map(EmptiedCluster::as_closure)
+            .chain(merged)
+    }
+
+    fn record_writes(&self) {
+        for emptied in self.emptied {
+            emptied.stamp.record_write("close");
+        }
+        for stamp in &self.new_stamps {
+            stamp.record_write("insert");
+        }
+        for group in &self.regrouped {
+            group.stamp.record_write("version");
+        }
+    }
+
+    fn into_outcome(self, written: &[Cluster]) -> UpsertOutcome {
+        let mut changes = ClusterDeltaSet::default();
+        for closure in self.closures() {
+            changes.mark_removed(closure.current.id);
+        }
+        for cluster in self.unchanged.iter().chain(written) {
+            changes.mark_upserted(cluster);
+        }
+
+        UpsertOutcome {
+            changes,
+            detached: self
+                .regrouped
+                .into_iter()
+                .flat_map(|group| group.detached)
+                .collect(),
+        }
+    }
+}
+
+/// The stored clusters no group of the round has taken yet. The first group to
+/// touch one takes it, and the members it leaves out are free from then on, as
+/// if it had been written. So are those of an emptied cluster, back in the
+/// mempool in the same flush.
+struct UnclaimedClusters {
+    clusters: HashMap<i64, Cluster>,
+    /// More than one id when past writes left a tx in two clusters: a group
+    /// that holds it takes both, which makes them one again.
+    ids_by_txid: HashMap<String, Vec<i64>>,
+}
+
+impl UnclaimedClusters {
+    fn new(stored: Vec<Cluster>, emptied: &[EmptiedCluster]) -> Self {
+        let mut ids_by_txid: HashMap<String, Vec<i64>> = HashMap::new();
+        for cluster in &stored {
+            for txid in cluster.txids() {
+                ids_by_txid
+                    .entry(txid.clone())
+                    .or_default()
+                    .push(cluster.id);
+            }
+        }
+
+        let clusters = stored
+            .into_iter()
+            .filter(|stored| emptied.iter().all(|e| e.cluster.id != stored.id))
+            .map(|cluster| (cluster.id, cluster))
+            .collect();
+
+        Self {
+            clusters,
+            ids_by_txid,
+        }
+    }
+
+    /// Takes the clusters that hold any of `txids`, the oldest first.
+    fn claim(&mut self, txids: &[String]) -> Vec<Cluster> {
+        let mut claimed: Vec<Cluster> = txids
+            .iter()
+            .filter_map(|txid| self.ids_by_txid.get(txid))
+            .flatten()
+            .filter_map(|id| self.clusters.remove(id))
+            .collect();
+        claimed.sort_by_key(|cluster| (cluster.first_seen_at, cluster.id));
+
+        claimed
+    }
+}
+
+/// Stored clusters the node now reports as one: `keep` takes its chunks and the
+/// others merge into it.
+struct Regrouped<'a> {
+    keep: Cluster,
+    merged: Vec<Cluster>,
+    chunks: &'a [ClusterChunk],
+    /// Members the node no longer groups here: the write unlinks them, and they
+    /// need a cluster of their own.
+    detached: Vec<String>,
+    /// One instant for the keeper's new version and every merged close, so no
+    /// member is in two clusters in between.
+    stamp: Stamp,
+}
+
+impl<'a> Regrouped<'a> {
+    fn new(
+        chunks: &'a [ClusterChunk],
+        txids: &[String],
+        mut oldest_first: Vec<Cluster>,
+        event_times: &TxEventTimes,
+    ) -> Self {
+        let members: HashSet<&String> = txids.iter().collect();
+        let detached: Vec<String> = oldest_first
+            .iter()
+            .flat_map(Cluster::txids)
+            .filter(|txid| !members.contains(*txid))
+            .cloned()
+            .collect();
+        let stamp = event_times.stamp(txids, &oldest_first);
+
+        Self {
+            keep: oldest_first.remove(0),
+            merged: oldest_first,
+            chunks,
+            detached,
+            stamp,
+        }
+    }
+
+    fn as_replacement(&self) -> ClusterReplacement<'_> {
+        ClusterReplacement {
+            current: &self.keep,
+            chunks: self.chunks,
+            created_at: self.stamp.at,
+        }
+    }
+
+    fn merged_closures(&self) -> impl Iterator<Item = ClusterClosure<'_>> {
+        self.merged.iter().map(|current| ClusterClosure {
+            current,
+            status: ClusterStatus::Merged,
+            closed_at: self.stamp.at,
+        })
+    }
+}
+
+/// Result of one round of writes: the clusters it touched, plus the txids it unlinked
 /// from their previous cluster and that still need one.
+#[derive(Default)]
 struct UpsertOutcome {
     changes: ClusterDeltaSet,
     detached: Vec<String>,
 }
 
 impl UpsertOutcome {
-    fn untouched(changes: ClusterDeltaSet) -> Self {
-        Self {
-            changes,
-            detached: Vec::new(),
-        }
+    fn merge(&mut self, other: UpsertOutcome) {
+        self.changes.merge(other.changes);
+        self.detached.extend(other.detached);
     }
 }
 
@@ -1098,8 +1313,45 @@ fn count_closed_by_flush(ids: &[i64], changes: &ClusterDeltaSet) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cluster, ClusterDeltaSet, ClusterStatus};
-    use testkit::fixtures::fixed_time;
+    use super::{Cluster, ClusterDeltaSet, ClusterService, ClusterStatus};
+    use crate::db::Repos;
+    use crate::infra::deps::Deps;
+    use shared::models::GetMempoolClusterModel;
+    use std::collections::{HashSet, VecDeque};
+    use testkit::fixtures::{ClusterFixture, fixed_time};
+    use testkit::mocks::MockClusterRetriever;
+
+    fn service(retriever: &MockClusterRetriever) -> ClusterService<MockClusterRetriever> {
+        Deps::new(
+            Repos::new(testkit::postgres::inert_pool()),
+            &testkit::deps::inert_clients(),
+        )
+        .with_cluster_retriever(retriever.clone())
+        .cluster_service()
+    }
+
+    fn node(clusters: &[&[&str]]) -> MockClusterRetriever {
+        MockClusterRetriever::strict(
+            clusters
+                .iter()
+                .map(|txids| ClusterFixture::new(txids).build())
+                .collect(),
+        )
+    }
+
+    fn queue(groups: &[&[&str]]) -> VecDeque<Vec<String>> {
+        groups
+            .iter()
+            .map(|group| group.iter().map(|txid| txid.to_string()).collect())
+            .collect()
+    }
+
+    fn members(clusters: &[GetMempoolClusterModel]) -> Vec<Vec<&str>> {
+        clusters
+            .iter()
+            .map(|cluster| cluster.txids().map(String::as_str).collect())
+            .collect()
+    }
 
     fn sorted(set: impl IntoIterator<Item = i64>) -> Vec<i64> {
         let mut v: Vec<i64> = set.into_iter().collect();
@@ -1178,5 +1430,73 @@ mod tests {
         base.merge(other);
         assert_eq!(sorted(base.upserted.into_keys()), vec![2]);
         assert_eq!(sorted(base.removed), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn a_round_asks_about_one_tx_of_each_group() {
+        let node = node(&[&["a", "b", "c"], &["d", "e"]]);
+        let mut pending = queue(&[&["a", "b", "c"], &["d", "e"]]);
+
+        let round = service(&node)
+            .fetch_round(&mut pending, &mut HashSet::new())
+            .await;
+
+        assert_eq!(members(&round), [vec!["a", "b", "c"], vec!["d", "e"]]);
+        assert_eq!(node.clusters_fetched(), ["a", "d"]);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_txs_an_answer_left_out_are_queued_as_two_groups() {
+        let node = node(&[&["a", "b"]]);
+        let mut pending = queue(&[&["a", "b", "c", "d", "e"]]);
+
+        service(&node)
+            .fetch_round(&mut pending, &mut HashSet::new())
+            .await;
+
+        assert_eq!(pending, queue(&[&["c", "d"], &["e"]]));
+    }
+
+    #[tokio::test]
+    async fn a_round_never_has_a_tx_in_two_clusters() {
+        // b arrived between the answer for a and the answer for b
+        let node = node(&[&["a", "b"], &["a"]]);
+        let mut pending = queue(&[&["a"], &["b"]]);
+
+        let round = service(&node)
+            .fetch_round(&mut pending, &mut HashSet::new())
+            .await;
+
+        assert_eq!(members(&round), [vec!["a"]]);
+        assert_eq!(pending, queue(&[&["b"]]));
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_bring_back_a_tx_that_just_left() {
+        let node = node(&[&["a", "left", "unseen"]]);
+        let service = service(&node);
+        let ledger = &service.mempool_ledger;
+        ledger.assert_present(&["a".into(), "left".into()]);
+        ledger.begin_flush().expect("entries").commit();
+        ledger.assert_evicted("left");
+
+        service
+            .fetch_round(&mut queue(&[&["a"]]), &mut HashSet::new())
+            .await;
+
+        assert_eq!(
+            ledger.clone_live_snapshot(),
+            HashSet::from(["a".into(), "unseen".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pass_ends_when_nothing_is_detached() {
+        let node = node(&[&["a", "b"]]);
+
+        service(&node).sync_clusters_for(&["a".into()], &[]).await;
+
+        assert_eq!(node.clusters_fetched(), ["a"]);
     }
 }

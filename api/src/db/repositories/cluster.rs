@@ -64,6 +64,20 @@ impl ClusterRepository {
         .await
     }
 
+    /// The active clusters that hold any of `txids`, in id order.
+    pub async fn find_active_by_txids(&self, txids: &[String]) -> RepoResult<Vec<Cluster>> {
+        if txids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query(
+            &self.pool,
+            REPO_LABEL,
+            "find_active_by_txids",
+            async |conn| load_clusters(conn, ClusterFilter::Holding(txids)).await,
+        )
+        .await
+    }
+
     pub async fn find_active(&self) -> RepoResult<Vec<Cluster>> {
         query(&self.pool, REPO_LABEL, "find_active", async |conn| {
             load_clusters(conn, ClusterFilter::Active).await
@@ -254,6 +268,7 @@ fn assemble_at_version(
 
 pub(super) enum ClusterFilter<'a> {
     Ids(&'a [i64]),
+    Holding(&'a [String]),
     Active,
 }
 
@@ -277,6 +292,13 @@ pub(super) async fn load_clusters(
         .into_boxed();
     statement = match filter {
         ClusterFilter::Ids(ids) => statement.filter(clusters::id.eq_any(ids)),
+        ClusterFilter::Holding(txids) => statement.filter(
+            clusters::id.eq_any(
+                live_chunk_txids::table
+                    .filter(live_chunk_txids::txid.eq_any(txids))
+                    .select(live_chunk_txids::cluster_id),
+            ),
+        ),
         ClusterFilter::Active => statement.filter(clusters::status.eq(ClusterStatus::Active)),
     };
     let rows: Vec<(ClusterRow, Option<ClusterChunkRow>)> = statement.load(conn).await?;

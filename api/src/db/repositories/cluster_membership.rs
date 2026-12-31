@@ -1,16 +1,17 @@
+use super::cluster::{ClusterFilter, load_clusters};
 use super::{MEMPOOL_DELTA_INSERT_CHUNK_SIZE, RepoResult, TRANSACTION_INSERT_CHUNK_SIZE};
 use crate::db::instrument::query;
 use crate::db::models::{
-    Cluster, ClusterChunkRow, ClusterRow, ClusterStatus, NewCluster, NewClusterChunk,
-    NewClusterRow, NewTransaction,
+    Cluster, ClusterRow, ClusterStatus, NewCluster, NewClusterChunk, NewClusterRow, NewTransaction,
 };
 use crate::db::pool::DbPool;
-use crate::db::schema::{cluster_chunks, clusters, transactions};
+use crate::db::schema::{cluster_chunks, clusters, sql_types, transactions};
 use diesel::prelude::*;
-use diesel::sql_types::{Array, BigInt};
+use diesel::sql_types::{Array, BigInt, Integer, Nullable, Text, Timestamptz};
+use diesel::upsert::excluded;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use shared::models::ClusterChunk;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use time::OffsetDateTime;
 
 /// `(cluster id, closed_at)`.
@@ -21,6 +22,34 @@ pub struct ClusterVersionUpdate<'a> {
     pub chunks: &'a [ClusterChunk],
     pub created_at: OffsetDateTime,
 }
+
+/// Gives a stored cluster new chunks, as its next version.
+pub struct ClusterReplacement<'a> {
+    pub current: &'a Cluster,
+    pub chunks: &'a [ClusterChunk],
+    pub created_at: OffsetDateTime,
+}
+
+/// Ends a stored cluster, as merged or evicted.
+pub struct ClusterClosure<'a> {
+    pub current: &'a Cluster,
+    pub status: ClusterStatus,
+    pub closed_at: OffsetDateTime,
+}
+
+/// Cluster writes that land together, or not at all. No tx may join two of
+/// them, and no cluster may be in two of them.
+///
+/// `current` is the cluster as we last read it from the database. If one of
+/// them has changed since, nothing is written.
+pub struct ClusterWrites<'a> {
+    pub new: &'a [NewCluster],
+    pub replaced: &'a [ClusterReplacement<'a>],
+    pub closed: &'a [ClusterClosure<'a>],
+}
+
+/// `(cluster id, status, closed_at)`.
+type ClosingRow = (i64, ClusterStatus, OffsetDateTime);
 
 const REPO_LABEL: &str = "cluster_membership";
 
@@ -51,6 +80,28 @@ struct AllocatedId {
     id: i64,
 }
 
+#[derive(QueryableByName)]
+struct LinkedTxid {
+    #[diesel(sql_type = Text)]
+    txid: String,
+}
+
+/// Where each tx whose membership changed belongs now, by txid. Kept aside and
+/// written last, so the rows the backfill also writes stay locked briefly.
+#[derive(Default)]
+struct MemberLinks(BTreeMap<String, Option<i64>>);
+
+impl MemberLinks {
+    /// A tx that also joins another cluster in the same write stays joined.
+    fn leave(&mut self, txid: &str) {
+        self.0.entry(txid.to_string()).or_insert(None);
+    }
+
+    fn join(&mut self, txid: &str, cluster_id: i64) {
+        self.0.insert(txid.to_string(), Some(cluster_id));
+    }
+}
+
 #[derive(Clone)]
 pub struct ClusterMembershipRepository {
     pool: DbPool,
@@ -69,7 +120,10 @@ impl ClusterMembershipRepository {
             "insert_with_members",
             async |conn| {
                 conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-                    let mut inserted = Self::insert_in(conn, std::slice::from_ref(new)).await?;
+                    let mut links = MemberLinks::default();
+                    let mut inserted =
+                        Self::insert_in(conn, std::slice::from_ref(new), &mut links).await?;
+                    Self::write_links(conn, links).await?;
                     Ok(inserted.remove(0))
                 })
                 .await
@@ -94,7 +148,10 @@ impl ClusterMembershipRepository {
                 for batch in new.chunks(MEMPOOL_DELTA_INSERT_CHUNK_SIZE) {
                     let rows = conn
                         .transaction::<_, diesel::result::Error, _>(async |conn| {
-                            Self::insert_in(conn, batch).await
+                            let mut links = MemberLinks::default();
+                            let rows = Self::insert_in(conn, batch, &mut links).await?;
+                            Self::write_links(conn, links).await?;
+                            Ok(rows)
                         })
                         .await?;
                     inserted.extend(rows);
@@ -105,10 +162,77 @@ impl ClusterMembershipRepository {
         .await
     }
 
+    /// Closes clusters, gives others their next version and inserts new ones: all
+    /// of them or none. Returns the replaced and the new ones, or `None` when
+    /// nothing was written because a cluster changed since it was read.
+    pub async fn write_many(&self, writes: &ClusterWrites<'_>) -> RepoResult<Option<Vec<Cluster>>> {
+        let closed = writes.closed.iter().map(|closure| closure.current);
+        let replaced = writes.replaced.iter().map(|replaced| replaced.current);
+        let read_versions: BTreeMap<i64, i32> = closed
+            .chain(replaced)
+            .map(|cluster| (cluster.id, cluster.version))
+            .collect();
+        let read_ids: Vec<i64> = read_versions.keys().copied().collect();
+
+        let closings: Vec<ClosingRow> = writes
+            .closed
+            .iter()
+            .map(|closure| (closure.current.id, closure.status, closure.closed_at))
+            .collect();
+        let updates: Vec<ClusterVersionUpdate> = writes
+            .replaced
+            .iter()
+            .map(|replaced| ClusterVersionUpdate {
+                cluster_id: replaced.current.id,
+                chunks: replaced.chunks,
+                created_at: replaced.created_at,
+            })
+            .collect();
+
+        query(&self.pool, REPO_LABEL, "write_many", async |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+                if Self::lock_active(conn, &read_ids).await? != read_versions {
+                    return Ok(None);
+                }
+
+                let mut links = MemberLinks::default();
+                Self::close_in(conn, &closings, &mut links).await?;
+                let mut written = Self::replace_chunks_in(conn, &updates, true, &mut links).await?;
+                written.extend(Self::insert_in(conn, writes.new, &mut links).await?);
+                Self::write_links(conn, links).await?;
+                Ok(Some(written))
+            })
+            .await
+        })
+        .await
+    }
+
+    /// Locks the clusters among `ids` that are still active, and returns the
+    /// version of each.
+    async fn lock_active(
+        conn: &mut AsyncPgConnection,
+        ids: &[i64],
+    ) -> Result<BTreeMap<i64, i32>, diesel::result::Error> {
+        // id order, so two writers locking overlapping sets cannot deadlock
+        let active = clusters::table
+            .filter(clusters::id.eq_any(ids))
+            .filter(clusters::status.eq(ClusterStatus::Active))
+            .order(clusters::id.asc())
+            .select((clusters::id, clusters::version))
+            .for_update()
+            .load(conn)
+            .await?;
+        Ok(active.into_iter().collect())
+    }
+
     async fn insert_in(
         conn: &mut AsyncPgConnection,
         new: &[NewCluster],
+        links: &mut MemberLinks,
     ) -> Result<Vec<Cluster>, diesel::result::Error> {
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
         // ids up front, so each chunk row knows its cluster without relying on
         // the order RETURNING hands rows back in
         let ids: Vec<i64> = diesel::sql_query(
@@ -149,23 +273,11 @@ impl ClusterMembershipRepository {
             .collect();
         Self::insert_chunks(conn, &chunk_rows).await?;
 
-        let members: Vec<String> = new
-            .iter()
-            .flat_map(|cluster| cluster.chunks.iter())
-            .flat_map(|chunk| chunk.txids.iter().cloned())
-            .collect();
-        Self::insert_hollow_members(conn, &members).await?;
-
-        diesel::sql_query(
-            "UPDATE transactions t \
-                SET cluster_id = ch.cluster_id \
-               FROM (SELECT cluster_id, unnest(txids) AS txid \
-                       FROM cluster_chunks WHERE cluster_id = ANY($1)) ch \
-              WHERE t.txid = ch.txid",
-        )
-        .bind::<Array<BigInt>, _>(&ids)
-        .execute(conn)
-        .await?;
+        for (&id, cluster) in ids.iter().zip(new) {
+            for txid in cluster.chunks.iter().flat_map(|chunk| &chunk.txids) {
+                links.join(txid, id);
+            }
+        }
 
         let mut new_by_id: HashMap<i64, &NewCluster> = ids.iter().copied().zip(new).collect();
         Ok(rows
@@ -189,97 +301,99 @@ impl ClusterMembershipRepository {
     pub async fn replace_chunks(&self, update: ClusterVersionUpdate<'_>) -> RepoResult<Cluster> {
         query(&self.pool, REPO_LABEL, "replace_chunks", async |conn| {
             conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-                Self::replace_chunks_in(conn, &update, true).await
+                Self::lock_active(conn, &[update.cluster_id]).await?;
+                let mut links = MemberLinks::default();
+                let cluster = Self::replace_chunks_in(conn, &[update], true, &mut links)
+                    .await?
+                    .pop()
+                    .ok_or(diesel::result::Error::NotFound)?;
+                Self::write_links(conn, links).await?;
+                Ok(cluster)
             })
             .await
         })
         .await
     }
 
+    /// [`Self::replace_chunks`] on clusters the caller locked. The caller also
+    /// writes `links`.
     async fn replace_chunks_in(
         conn: &mut AsyncPgConnection,
-        update: &ClusterVersionUpdate<'_>,
+        updates: &[ClusterVersionUpdate<'_>],
         live: bool,
-    ) -> Result<Cluster, diesel::result::Error> {
-        let &ClusterVersionUpdate {
-            cluster_id,
-            chunks,
-            created_at,
-        } = update;
+        links: &mut MemberLinks,
+    ) -> Result<Vec<Cluster>, diesel::result::Error> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let by_id: HashMap<i64, &ClusterVersionUpdate<'_>> = updates
+            .iter()
+            .map(|update| (update.cluster_id, update))
+            .collect();
+        let ids: Vec<i64> = by_id.keys().copied().collect();
+        let mut current = load_clusters(conn, ClusterFilter::Ids(&ids)).await?;
 
-        let old: ClusterRow = clusters::table
-            .find(cluster_id)
-            .select(ClusterRow::as_select())
-            .for_update()
-            .first(conn)
-            .await?;
-        let current_rows: Vec<ClusterChunkRow> = cluster_chunks::table
-            .filter(cluster_chunks::cluster_id.eq(cluster_id))
-            .filter(cluster_chunks::version.eq(old.version))
-            .order(cluster_chunks::position.asc())
-            .select(ClusterChunkRow::as_select())
-            .load(conn)
-            .await?;
-        let current_created_at = current_rows.iter().map(|row| row.created_at).max();
-        let current: Vec<ClusterChunk> = current_rows.into_iter().map(ClusterChunk::from).collect();
-        if old.status != ClusterStatus::Active || current == chunks {
-            return Ok(Cluster {
-                version_created_at: current_created_at,
-                ..Cluster::from_row(old, current)
-            });
+        let mut changed: Vec<i64> = Vec::new();
+        let mut versions: Vec<i32> = Vec::new();
+        let mut weights: Vec<i64> = Vec::new();
+        let mut fees: Vec<i64> = Vec::new();
+        let mut rows: Vec<NewClusterChunk> = Vec::new();
+        for cluster in &mut current {
+            let &ClusterVersionUpdate {
+                chunks, created_at, ..
+            } = by_id[&cluster.id];
+            if cluster.status != ClusterStatus::Active || cluster.chunks == chunks {
+                continue;
+            }
+
+            let old = std::mem::replace(&mut cluster.chunks, chunks.to_vec());
+            let before: HashSet<&String> = old.iter().flat_map(|chunk| &chunk.txids).collect();
+            let after: HashSet<&String> = cluster.txids().collect();
+            for txid in before.difference(&after) {
+                links.leave(txid);
+            }
+            for txid in after.difference(&before) {
+                links.join(txid, cluster.id);
+            }
+
+            let sums = totals(chunks);
+            cluster.version += 1;
+            cluster.total_weight = sums.weight;
+            cluster.total_fee = sums.fee;
+            cluster.version_created_at = Some(created_at);
+
+            changed.push(cluster.id);
+            versions.push(cluster.version);
+            weights.push(sums.weight);
+            fees.push(sums.fee);
+            rows.extend(chunk_rows(
+                cluster.id,
+                cluster.version,
+                chunks,
+                live,
+                created_at,
+            ));
+        }
+        if changed.is_empty() {
+            return Ok(current);
         }
 
-        let version = old.version + 1;
-        diesel::update(
-            cluster_chunks::table
-                .filter(cluster_chunks::cluster_id.eq(cluster_id))
-                .filter(cluster_chunks::version.eq(old.version)),
+        Self::retire_chunks(conn, &changed).await?;
+        Self::insert_chunks(conn, &rows).await?;
+        diesel::sql_query(
+            "UPDATE clusters c \
+                SET version = u.version, total_weight = u.total_weight, total_fee = u.total_fee \
+               FROM unnest($1, $2, $3, $4) AS u(id, version, total_weight, total_fee) \
+              WHERE c.id = u.id",
         )
-        .set(cluster_chunks::live.eq(false))
+        .bind::<Array<BigInt>, _>(&changed)
+        .bind::<Array<Integer>, _>(&versions)
+        .bind::<Array<BigInt>, _>(&weights)
+        .bind::<Array<BigInt>, _>(&fees)
         .execute(conn)
         .await?;
-        Self::insert_chunks(
-            conn,
-            &chunk_rows(cluster_id, version, chunks, live, created_at),
-        )
-        .await?;
 
-        let sums = totals(chunks);
-        let row = diesel::update(clusters::table.find(cluster_id))
-            .set((
-                clusters::version.eq(version),
-                clusters::total_weight.eq(sums.weight),
-                clusters::total_fee.eq(sums.fee),
-            ))
-            .returning(ClusterRow::as_returning())
-            .get_result(conn)
-            .await?;
-        let cluster = Cluster {
-            version_created_at: Some(created_at),
-            ..Cluster::from_row(row, chunks.to_vec())
-        };
-
-        let members: Vec<String> = cluster.txids().cloned().collect();
-
-        // detach txs that are no longer members of the cluster
-        diesel::update(transactions::table)
-            .filter(transactions::cluster_id.eq(cluster_id))
-            .filter(transactions::txid.ne_all(&members))
-            .set(transactions::cluster_id.eq(None::<i64>))
-            .execute(conn)
-            .await?;
-
-        Self::insert_hollow_members(conn, &members).await?;
-
-        // attach current members to the cluster
-        diesel::update(transactions::table)
-            .filter(transactions::txid.eq_any(&members))
-            .filter(transactions::cluster_id.is_distinct_from(cluster_id))
-            .set(transactions::cluster_id.eq(cluster_id))
-            .execute(conn)
-            .await?;
-
-        Ok(cluster)
+        Ok(current)
     }
 
     /// Closes each cluster at its own instant: the last of its members left
@@ -304,49 +418,65 @@ impl ClusterMembershipRepository {
         if closings.is_empty() {
             return Ok(0);
         }
-        let status = ClusterStatus::from(closing);
         let ids: Vec<i64> = closings.iter().map(|&(id, _)| id).collect();
-        let ids = ids.as_slice();
 
         query(&self.pool, REPO_LABEL, "close_many", async |conn| {
             conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-                // id order, so two writers locking overlapping sets cannot deadlock
-                let closing: Vec<i64> = clusters::table
-                    .filter(clusters::id.eq_any(ids))
-                    .filter(clusters::status.eq(ClusterStatus::Active))
-                    .order(clusters::id.asc())
-                    .select(clusters::id)
-                    .for_update()
-                    .load(conn)
-                    .await?;
-                if closing.is_empty() {
-                    return Ok(0);
-                }
-
-                let mut by_instant: BTreeMap<OffsetDateTime, Vec<i64>> = BTreeMap::new();
-                for &(id, at) in closings {
-                    if closing.binary_search(&id).is_ok() {
-                        by_instant.entry(at).or_default().push(id);
-                    }
-                }
-                for (at, ids) in by_instant {
-                    diesel::update(clusters::table.filter(clusters::id.eq_any(&ids)))
-                        .set((clusters::status.eq(status), clusters::closed_at.eq(at)))
-                        .execute(conn)
-                        .await?;
-                }
-                Self::retire_chunks(conn, &closing).await?;
-                diesel::update(transactions::table)
-                    .filter(transactions::cluster_id.eq_any(&closing))
-                    .set(transactions::cluster_id.eq(None::<i64>))
-                    .execute(conn)
-                    .await?;
-
-                Ok(closing.len())
+                let active = Self::lock_active(conn, &ids).await?;
+                let closings: Vec<ClosingRow> = closings
+                    .iter()
+                    .filter(|(id, _)| active.contains_key(id))
+                    .map(|&(id, at)| (id, closing.into(), at))
+                    .collect();
+                let mut links = MemberLinks::default();
+                Self::close_in(conn, &closings, &mut links).await?;
+                Self::write_links(conn, links).await?;
+                Ok(closings.len())
             })
             .await
         })
         .await
+    }
+
+    /// Closes clusters the caller locked. The caller also writes `links`.
+    async fn close_in(
+        conn: &mut AsyncPgConnection,
+        closings: &[ClosingRow],
+        links: &mut MemberLinks,
+    ) -> Result<(), diesel::result::Error> {
+        if closings.is_empty() {
+            return Ok(());
+        }
+
+        let ids: Vec<i64> = closings.iter().map(|&(id, ..)| id).collect();
+        let statuses: Vec<ClusterStatus> = closings.iter().map(|&(_, status, _)| status).collect();
+        let closed_at: Vec<OffsetDateTime> = closings.iter().map(|&(.., at)| at).collect();
+        diesel::sql_query(
+            "UPDATE clusters c \
+                SET status = u.status, closed_at = u.closed_at \
+               FROM unnest($1, $2, $3) AS u(id, status, closed_at) \
+              WHERE c.id = u.id",
+        )
+        .bind::<Array<BigInt>, _>(&ids)
+        .bind::<Array<sql_types::ClusterStatus>, _>(&statuses)
+        .bind::<Array<Timestamptz>, _>(&closed_at)
+        .execute(conn)
+        .await?;
+
+        let members: Vec<Vec<String>> = diesel::update(
+            cluster_chunks::table
+                .filter(cluster_chunks::cluster_id.eq_any(&ids))
+                .filter(cluster_chunks::live),
+        )
+        .set(cluster_chunks::live.eq(false))
+        .returning(cluster_chunks::txids)
+        .get_results(conn)
+        .await?;
+        for txid in members.iter().flatten() {
+            links.leave(txid);
+        }
+
+        Ok(())
     }
 
     /// Marks the still-active clusters among `ids` as confirmed, in one
@@ -377,15 +507,7 @@ impl ClusterMembershipRepository {
         confirmed_at: OffsetDateTime,
         closed_at: OffsetDateTime,
     ) -> Result<usize, diesel::result::Error> {
-        // id order, so two writers locking overlapping sets cannot deadlock
-        let pending: Vec<i64> = clusters::table
-            .filter(clusters::id.eq_any(ids))
-            .filter(clusters::status.eq(ClusterStatus::Active))
-            .order(clusters::id.asc())
-            .select(clusters::id)
-            .for_update()
-            .load(conn)
-            .await?;
+        let pending: Vec<i64> = Self::lock_active(conn, ids).await?.into_keys().collect();
         if pending.is_empty() {
             return Ok(0);
         }
@@ -416,9 +538,6 @@ impl ClusterMembershipRepository {
         if updates.is_empty() {
             return Ok(0);
         }
-        // id order, so two writers locking overlapping sets cannot deadlock
-        let mut updates: Vec<&ClusterVersionUpdate<'_>> = updates.iter().collect();
-        updates.sort_by_key(|update| update.cluster_id);
         let ids: Vec<i64> = updates.iter().map(|update| update.cluster_id).collect();
 
         query(
@@ -427,10 +546,13 @@ impl ClusterMembershipRepository {
             "trim_and_confirm_many",
             async |conn| {
                 conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-                    for update in &updates {
-                        Self::replace_chunks_in(conn, update, false).await?;
-                    }
-                    Self::confirm_many_in(conn, &ids, confirmed_at, closed_at).await
+                    Self::lock_active(conn, &ids).await?;
+                    let mut links = MemberLinks::default();
+                    Self::replace_chunks_in(conn, updates, false, &mut links).await?;
+                    let confirmed =
+                        Self::confirm_many_in(conn, &ids, confirmed_at, closed_at).await?;
+                    Self::write_links(conn, links).await?;
+                    Ok(confirmed)
                 })
                 .await
             },
@@ -467,24 +589,47 @@ impl ClusterMembershipRepository {
         Ok(())
     }
 
-    async fn insert_hollow_members(
+    /// Points each tx at its cluster, inserting a hollow row for a member that
+    /// has none.
+    async fn write_links(
         conn: &mut AsyncPgConnection,
-        txids: &[String],
+        MemberLinks(links): MemberLinks,
     ) -> Result<(), diesel::result::Error> {
-        if txids.is_empty() {
+        if links.is_empty() {
             return Ok(());
         }
 
-        let rows: Vec<NewTransaction> = txids
+        let (txids, cluster_ids): (Vec<&String>, Vec<Option<i64>>) =
+            links.iter().map(|(txid, id)| (txid, *id)).unzip();
+        let stored: HashSet<String> = diesel::sql_query(
+            "UPDATE transactions t \
+                SET cluster_id = l.cluster_id \
+               FROM unnest($1, $2) AS l(txid, cluster_id) \
+              WHERE t.txid = l.txid \
+             RETURNING t.txid",
+        )
+        .bind::<Array<Text>, _>(&txids)
+        .bind::<Array<Nullable<BigInt>>, _>(&cluster_ids)
+        .load::<LinkedTxid>(conn)
+        .await?
+        .into_iter()
+        .map(|row| row.txid)
+        .collect();
+
+        let missing: Vec<NewTransaction> = links
             .iter()
-            .map(|txid| NewTransaction::hollow(txid))
+            .filter(|(txid, id)| id.is_some() && !stored.contains(*txid))
+            .map(|(txid, &cluster_id)| NewTransaction {
+                cluster_id,
+                ..NewTransaction::hollow(txid)
+            })
             .collect();
-        let rows = NewTransaction::sorted_by_txid(&rows);
-        for chunk in rows.chunks(TRANSACTION_INSERT_CHUNK_SIZE) {
+        for chunk in missing.chunks(TRANSACTION_INSERT_CHUNK_SIZE) {
             diesel::insert_into(transactions::table)
-                .values(chunk.to_vec())
+                .values(chunk)
                 .on_conflict(transactions::txid)
-                .do_nothing()
+                .do_update()
+                .set(transactions::cluster_id.eq(excluded(transactions::cluster_id)))
                 .execute(conn)
                 .await?;
         }

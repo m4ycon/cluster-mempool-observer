@@ -1194,9 +1194,8 @@ async fn a_member_the_cluster_path_already_admitted_gets_no_second_add_event() {
     let deps = deps(pool.clone()).with_cluster_retriever(retriever);
     let reconciler = deps.mempool_reconciler();
 
-    // the node's getmempoolcluster answer arrives first: handle_candidates_covering
-    // asserts "a" and "b" present, and the reconciler's flush writes one
-    // add_mempool event for each
+    // the node's getmempoolcluster answer arrives first and admits "a" and "b",
+    // and the reconciler's flush writes one add_mempool event for each
     deps.cluster_service()
         .sync_clusters_for(&["a".into()], &[])
         .await;

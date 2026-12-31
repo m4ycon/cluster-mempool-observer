@@ -109,6 +109,10 @@ impl FlushBatch {
         distinct_txids(&self.entries, DeltaDirection::Add)
     }
 
+    pub fn removed_txids(&self) -> Vec<String> {
+        distinct_txids(&self.entries, DeltaDirection::Remove)
+    }
+
     /// When each txid in the batch was last observed, in either direction.
     pub fn last_observed_at(&self) -> TxTimes {
         self.entries

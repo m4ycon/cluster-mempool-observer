@@ -20,8 +20,9 @@ async fn getmempoolcluster_should_answer_with_the_txs_singleton_cluster() {
 
     // execution
     let cluster = ClusterRpcRetriever::new(rpc)
-        .get_mempool_cluster(&txid.to_string())
+        .get_mempool_clusters(&[txid.to_string()])
         .await
+        .remove(0)
         .expect("retrieve mempool cluster");
 
     // assertion
@@ -54,8 +55,9 @@ async fn getmempoolcluster_should_report_a_mined_tx_as_missing_from_the_mempool(
 
     // execution
     let err = ClusterRpcRetriever::new(rpc)
-        .get_mempool_cluster(&txid.to_string())
+        .get_mempool_clusters(&[txid.to_string()])
         .await
+        .remove(0)
         .expect_err("a mined tx has no cluster");
 
     // assertion
@@ -63,4 +65,28 @@ async fn getmempoolcluster_should_report_a_mined_tx_as_missing_from_the_mempool(
         matches!(err, ObserverError::TxNotFoundInMempool(_)),
         "expected TxNotFoundInMempool, got {err}"
     );
+}
+
+#[tokio::test]
+async fn getmempoolcluster_should_answer_a_batch_in_order_when_one_tx_is_unknown() {
+    // scenario
+    let (node, rpc) = setup_node_and_rpc_client();
+    let node_address = node.client.new_address().expect("new address");
+    maturate_coinbase(&node, &node_address);
+    let txid = send_to_address(&node, &node_address).to_string();
+    let unknown = "0".repeat(64);
+
+    // execution
+    let clusters = ClusterRpcRetriever::new(rpc)
+        .get_mempool_clusters(&[unknown, txid.clone()])
+        .await;
+
+    // assertion
+    assert_eq!(clusters.len(), 2);
+    assert!(matches!(
+        clusters[0],
+        Err(ObserverError::TxNotFoundInMempool(_))
+    ));
+    let known = clusters[1].as_ref().expect("retrieve mempool cluster");
+    assert_eq!(known.txids().collect::<Vec<_>>(), vec![&txid]);
 }

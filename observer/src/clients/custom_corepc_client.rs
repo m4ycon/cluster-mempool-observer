@@ -75,6 +75,10 @@ impl Batch {
         self.push("getmempoolentry", &[txid.to_string().into()])
     }
 
+    pub fn get_mempool_cluster(&mut self, txid: Txid) -> Slot<GetMempoolCluster> {
+        self.push("getmempoolcluster", &[txid.to_string().into()])
+    }
+
     /// The method of each request, in the order the slots index them.
     pub fn methods(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.calls.iter().map(|(method, _)| *method)
@@ -128,7 +132,6 @@ corepc_client::impl_client_v17__get_block_count!();
 corepc_client::impl_client_v17__get_block_hash!();
 corepc_client::impl_client_v29__get_block!();
 corepc_client::impl_client_v17__get_blockchain_info!();
-corepc_client::impl_client_v31__get_mempool_cluster!();
 corepc_client::impl_client_v17__get_mempool_entry!();
 corepc_client::impl_client_v31__get_mempool_feerate_diagram!();
 corepc_client::impl_client_v17__get_mempool_info!();

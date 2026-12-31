@@ -317,25 +317,31 @@ impl MockClusterRetriever {
 }
 
 impl ClusterRetriever for MockClusterRetriever {
-    async fn get_mempool_cluster(
+    async fn get_mempool_clusters(
         &self,
-        txid: &str,
-    ) -> Result<GetMempoolClusterModel, ObserverError> {
-        self.clusters_fetched.lock().unwrap().push(txid.to_string());
-        let seeded = self.seed_clusters.lock().unwrap().get(txid).cloned();
-        match seeded {
-            Some(cluster) => Ok(cluster),
-            None if self.strict => Err(ObserverError::TxNotFoundInMempool(txid.to_string())),
-            None => Ok(GetMempoolClusterModel {
-                cluster_weight: 0,
-                tx_count: 1,
-                chunks: vec![ClusterChunk {
-                    txids: vec![txid.to_string()],
-                    fee_sats: 0,
-                    weight: 0,
-                }],
-            }),
-        }
+        txids: &[String],
+    ) -> Vec<Result<GetMempoolClusterModel, ObserverError>> {
+        self.clusters_fetched
+            .lock()
+            .unwrap()
+            .extend(txids.iter().cloned());
+        let seed = self.seed_clusters.lock().unwrap();
+        txids
+            .iter()
+            .map(|txid| match seed.get(txid) {
+                Some(cluster) => Ok(cluster.clone()),
+                None if self.strict => Err(ObserverError::TxNotFoundInMempool(txid.to_string())),
+                None => Ok(GetMempoolClusterModel {
+                    cluster_weight: 0,
+                    tx_count: 1,
+                    chunks: vec![ClusterChunk {
+                        txids: vec![txid.to_string()],
+                        fee_sats: 0,
+                        weight: 0,
+                    }],
+                }),
+            })
+            .collect()
     }
 }
 

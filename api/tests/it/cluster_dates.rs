@@ -67,9 +67,11 @@ async fn flush(
         .iter()
         .map(|(txid, at)| (txid.to_string(), *at))
         .collect();
-    deps.cluster_service()
+    let service = deps.cluster_service();
+    let fetch = service.fetch_clusters(&ids(added), &ids(evicted)).await;
+    service
         .sync_clusters_after_flush(
-            &ids(added),
+            fetch,
             &FlushOutcome {
                 new_txids: Vec::new(),
                 existing: Vec::new(),
@@ -414,8 +416,10 @@ async fn a_member_the_next_flush_carries_dates_the_cluster_at_its_sighting() {
 
     deps.mempool_ledger.assert_present(&ids(&["x"]));
     let x_seen = micros(deps.mempool_ledger.last_observed_at(&ids(&["x"]))["x"]);
-    deps.cluster_service()
-        .sync_clusters_after_flush(&ids(&["a"]), &outcome, observed)
+    let service = deps.cluster_service();
+    let fetch = service.fetch_clusters(&ids(&["a"]), &[]).await;
+    service
+        .sync_clusters_after_flush(fetch, &outcome, observed)
         .await;
     deps.mempool_reconciler().tick().await;
 
@@ -550,6 +554,10 @@ fn a_write_records_its_lag_or_that_nothing_explained_it() {
         flush(&deps, &["a", "x"], &[], &[("a", t(1)), ("x", t(1))]).await;
         retriever.set_clusters(node(&[&["a", "b"]]));
         flush(&deps, &["b"], &[], &[("b", t(2))]).await;
+        // a second answer with nothing new is not a write
+        flush(&deps, &["b"], &[], &[("b", t(3))]).await;
+        retriever.set_clusters(node(&[]));
+        flush(&deps, &[], &["a", "b"], &[("a", t(4)), ("b", t(4))]).await;
     });
 
     assert_series(
@@ -559,6 +567,10 @@ fn a_write_records_its_lag_or_that_nothing_explained_it() {
     assert_series(
         &rendered,
         r#"cluster_write_lag_seconds_count{path="version"} 1"#,
+    );
+    assert_series(
+        &rendered,
+        r#"cluster_write_lag_seconds_count{path="close"} 1"#,
     );
     assert_series(
         &rendered,

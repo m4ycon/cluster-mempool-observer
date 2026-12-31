@@ -1,7 +1,7 @@
 use crate::db::models::BackfillNeeds;
 use crate::db::{FlushOutcome, MempoolLedgerRepository};
 use crate::infra::block_gate::BlockGate;
-use crate::services::cluster::ClusterService;
+use crate::services::cluster::{ClusterFetch, ClusterService};
 use crate::services::pubsub::PubSubService;
 use crate::services::tx_backfill::TxBackfillQueue;
 use observer::retrievers::{ClusterRetriever, ClusterRpcRetriever};
@@ -109,23 +109,36 @@ impl<CR: ClusterRetriever> MempoolReconciler<CR> {
             return;
         };
 
-        let outcome = timed_async(
-            MEMPOOL_LEDGER_FLUSH_SECONDS,
-            self.repository
-                .write_batch(batch.entries(), &|| self.block_gate.is_held()),
-        )
-        .await;
+        let added = batch.added_txids();
+        let removed = batch.removed_txids();
+        // The node is asked while the batch is written. A flush that did not
+        // land ends the wait for the answers.
+        let flushed = tokio::try_join!(
+            async {
+                match timed_async(
+                    MEMPOOL_LEDGER_FLUSH_SECONDS,
+                    self.repository
+                        .write_batch(batch.entries(), &|| self.block_gate.is_held()),
+                )
+                .await
+                {
+                    Ok(Some(outcome)) => Ok(outcome),
+                    not_flushed => Err(not_flushed),
+                }
+            },
+            async { Ok(self.cluster_service.fetch_clusters(&added, &removed).await) },
+        );
 
-        let mut outcome: FlushOutcome = match outcome {
-            Ok(Some(outcome)) => outcome,
-            Ok(None) => {
+        let (mut outcome, cluster_fetch): (FlushOutcome, ClusterFetch) = match flushed {
+            Ok(flushed) => flushed,
+            Err(Ok(_)) => {
                 metrics::counter!(MEMPOOL_FLUSH_PREEMPTED_TOTAL).increment(1);
                 tracing::info!(
                     "mempool reconciler: flush preempted by a block, retrying next tick"
                 );
                 return;
             }
-            Err(e) => {
+            Err(Err(e)) => {
                 // No rollback needed: nothing committed to the journal yet, so
                 // the same prefix comes back on the next tick.
                 metrics::counter!(MEMPOOL_PERSIST_FAILED_TOTAL, "stage" => "write_batch")
@@ -139,7 +152,6 @@ impl<CR: ClusterRetriever> MempoolReconciler<CR> {
 
         // Read out before commit consumes the batch.
         let (added_count, removed_count) = batch.transition_counts();
-        let added = batch.added_txids();
         let observed = batch.last_observed_at();
         let (event_added, event_removed) = batch.residency_delta();
 
@@ -176,7 +188,7 @@ impl<CR: ClusterRetriever> MempoolReconciler<CR> {
             .await;
 
         self.cluster_service
-            .sync_clusters_after_flush(&added, &outcome, observed)
+            .sync_clusters_after_flush(cluster_fetch, &outcome, observed)
             .await;
     }
 }

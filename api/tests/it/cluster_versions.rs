@@ -1,8 +1,11 @@
 #![cfg(feature = "db_integration_tests")]
 
-use api::db::models::{ClusterChunkRow, ClusterStatus, NewCluster};
+use api::db::models::{Cluster, ClusterChunkRow, ClusterStatus, NewCluster};
 use api::db::schema::{cluster_chunks, live_chunk_txids, transactions};
-use api::db::{ClusterVersionUpdate, DbPool, Repos, TransactionRepository};
+use api::db::{
+    ClusterClosure, ClusterReplacement, ClusterVersionUpdate, ClusterWrites, DbPool, Repos,
+    TransactionRepository,
+};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use futures::StreamExt;
@@ -605,22 +608,21 @@ async fn full_confirm_closes_without_a_new_version() {
     );
 }
 
-async fn insert_cluster(repos: &Repos, ids: &[&str]) -> i64 {
+async fn insert_cluster(repos: &Repos, ids: &[&str]) -> Cluster {
     repos
         .cluster_membership
         .insert_with_members(&ClusterFixture::new(ids).build_new_cluster())
         .await
         .expect("insert")
-        .id
 }
 
 #[tokio::test]
 async fn confirm_many_closes_each_cluster() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
-    let ab = insert_cluster(&repos, &["a", "b"]).await;
-    let c = insert_cluster(&repos, &["c"]).await;
-    let empty = insert_cluster(&repos, &[]).await;
+    let ab = insert_cluster(&repos, &["a", "b"]).await.id;
+    let c = insert_cluster(&repos, &["c"]).await.id;
+    let empty = insert_cluster(&repos, &[]).await.id;
     let closed_at = fixed_time() + time::Duration::seconds(30);
 
     let confirmed = repos
@@ -648,8 +650,8 @@ async fn confirm_many_closes_each_cluster() {
 async fn confirm_many_leaves_an_already_confirmed_cluster_alone() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
-    let ab = insert_cluster(&repos, &["a", "b"]).await;
-    let c = insert_cluster(&repos, &["c"]).await;
+    let ab = insert_cluster(&repos, &["a", "b"]).await.id;
+    let c = insert_cluster(&repos, &["c"]).await.id;
     let earlier = fixed_time() - time::Duration::minutes(10);
     repos
         .cluster_membership
@@ -689,8 +691,8 @@ async fn confirm_many_leaves_an_already_confirmed_cluster_alone() {
 async fn trim_and_confirm_many_closes_a_version_of_only_the_given_chunks() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
-    let abc = insert_cluster(&repos, &["a", "b", "c"]).await;
-    let de = insert_cluster(&repos, &["d", "e"]).await;
+    let abc = insert_cluster(&repos, &["a", "b", "c"]).await.id;
+    let de = insert_cluster(&repos, &["d", "e"]).await.id;
 
     let mined_abc = vec![chunk(&["a"], 50, TX_WEIGHT as u64)];
     let mined_de = vec![chunk(&["e"], 70, TX_WEIGHT as u64)];
@@ -754,7 +756,7 @@ async fn trim_and_confirm_many_closes_a_version_of_only_the_given_chunks() {
 async fn replacing_the_chunks_of_a_closed_cluster_changes_nothing() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
-    let ab = insert_cluster(&repos, &["a", "b"]).await;
+    let ab = insert_cluster(&repos, &["a", "b"]).await.id;
     repos
         .cluster_membership
         .mark_evicted(&[(ab, OffsetDateTime::now_utc())])
@@ -786,11 +788,421 @@ async fn replacing_the_chunks_of_a_closed_cluster_changes_nothing() {
     assert_live_matches_state(&repos, &pool).await;
 }
 
+async fn find_cluster(repos: &Repos, id: i64) -> Cluster {
+    repos
+        .cluster
+        .find_by_ids(&[id])
+        .await
+        .expect("load")
+        .pop()
+        .expect("row")
+}
+
+async fn write_many(repos: &Repos, writes: ClusterWrites<'_>) -> Vec<Cluster> {
+    repos
+        .cluster_membership
+        .write_many(&writes)
+        .await
+        .expect("write_many")
+        .expect("nothing changed since the read")
+}
+
+#[tokio::test]
+async fn write_many_inserts_each_new_cluster_with_its_own_chunks() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    seed_sized_txs(&repos.transaction, &["a"]).await;
+
+    let later = fixed_time() + time::Duration::seconds(30);
+    let abc = NewCluster {
+        chunks: vec![chunk(&["b", "a"], 900, 800), chunk(&["c"], 100, 400)],
+        first_seen_at: fixed_time(),
+    };
+    let d = NewCluster {
+        chunks: vec![chunk(&["d"], 70, 500)],
+        first_seen_at: later,
+    };
+
+    let written = write_many(
+        &repos,
+        ClusterWrites {
+            new: &[abc, d],
+            replaced: &[],
+            closed: &[],
+        },
+    )
+    .await;
+
+    assert_eq!(written.len(), 2);
+    for (ids, chunks, weight, fee, at) in [
+        (
+            vec!["a", "b", "c"],
+            vec![chunk(&["b", "a"], 900, 800), chunk(&["c"], 100, 400)],
+            1200,
+            1000,
+            fixed_time(),
+        ),
+        (vec!["d"], vec![chunk(&["d"], 70, 500)], 500, 70, later),
+    ] {
+        let returned = written
+            .iter()
+            .find(|cluster| cluster.chunks == chunks)
+            .expect("returned");
+
+        for cluster in [returned, &find_cluster(&repos, returned.id).await] {
+            assert_eq!(cluster.status, ClusterStatus::Active);
+            assert_eq!(cluster.version, 1);
+            assert_eq!(cluster.chunks, chunks);
+            assert_eq!((cluster.total_weight, cluster.total_fee), (weight, fee));
+            assert_eq!(cluster.first_seen_at, at);
+            assert_eq!(cluster.version_created_at, Some(at));
+        }
+
+        for txid in ids {
+            assert_eq!(cluster_link(&pool, txid).await, Some(returned.id), "{txid}");
+        }
+    }
+
+    let stored = repos
+        .transaction
+        .find_by_txids(&txids(&["a"]))
+        .await
+        .expect("query");
+    assert_eq!(stored[0].weight, TX_WEIGHT, "stored tx overwritten");
+    assert_live_matches_state(&repos, &pool).await;
+}
+
+#[tokio::test]
+async fn write_many_gives_each_replaced_cluster_its_own_next_version() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let ab = insert_cluster(&repos, &["a", "b"]).await;
+    let cd = insert_cluster(&repos, &["c", "d"]).await;
+    let staying = ["a", "c", "d"];
+    let tx_rows = tx_row_versions(&pool, &staying).await;
+
+    let ae_chunks = [chunk(&["e"], 900, 400), chunk(&["a"], 100, 600)];
+    let cd_chunks = [chunk(&["d"], 70, 300), chunk(&["c"], 30, 200)];
+    let ae_at = fixed_time() + time::Duration::seconds(30);
+    let cd_at = fixed_time() + time::Duration::seconds(60);
+
+    let written = write_many(
+        &repos,
+        ClusterWrites {
+            new: &[],
+            replaced: &[
+                ClusterReplacement {
+                    current: &cd,
+                    chunks: &cd_chunks,
+                    created_at: cd_at,
+                },
+                ClusterReplacement {
+                    current: &ab,
+                    chunks: &ae_chunks,
+                    created_at: ae_at,
+                },
+            ],
+            closed: &[],
+        },
+    )
+    .await;
+
+    assert_eq!(written.len(), 2);
+    let rows = chunk_rows(&pool).await;
+    for (before, chunks, weight, fee, at) in [
+        (&ab, &ae_chunks, 1000, 1000, ae_at),
+        (&cd, &cd_chunks, 500, 100, cd_at),
+    ] {
+        let returned = written
+            .iter()
+            .find(|cluster| cluster.id == before.id)
+            .expect("returned");
+
+        for cluster in [returned, &find_cluster(&repos, before.id).await] {
+            assert_eq!(cluster.status, ClusterStatus::Active);
+            assert_eq!(cluster.version, 2);
+            assert_eq!(cluster.chunks, chunks);
+            assert_eq!((cluster.total_weight, cluster.total_fee), (weight, fee));
+            assert_eq!(cluster.first_seen_at, before.first_seen_at);
+            assert_eq!(cluster.version_created_at, Some(at));
+        }
+
+        let stored_versions: Vec<Vec<Vec<String>>> = [&before.chunks[..], &chunks[..]]
+            .iter()
+            .map(|chunks| chunks.iter().map(|chunk| chunk.txids.clone()).collect())
+            .collect();
+        assert_eq!(versions(&rows, before.id), stored_versions);
+    }
+
+    assert_eq!(cluster_link(&pool, "b").await, None);
+    assert_eq!(cluster_link(&pool, "e").await, Some(ab.id));
+    assert_eq!(
+        tx_row_versions(&pool, &staying).await,
+        tx_rows,
+        "rewrote the row of a member that stayed"
+    );
+    assert_live_matches_state(&repos, &pool).await;
+}
+
+#[tokio::test]
+async fn write_many_closes_each_cluster_with_its_own_status_and_instant() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let ab = insert_cluster(&repos, &["a", "b"]).await;
+    let c = insert_cluster(&repos, &["c"]).await;
+    let untouched = insert_cluster(&repos, &["d"]).await;
+
+    let ab_at = fixed_time() + time::Duration::seconds(30);
+    let c_at = fixed_time() + time::Duration::seconds(60);
+
+    let written = write_many(
+        &repos,
+        ClusterWrites {
+            new: &[],
+            replaced: &[],
+            closed: &[
+                ClusterClosure {
+                    current: &c,
+                    status: ClusterStatus::Merged,
+                    closed_at: c_at,
+                },
+                ClusterClosure {
+                    current: &ab,
+                    status: ClusterStatus::Evicted,
+                    closed_at: ab_at,
+                },
+            ],
+        },
+    )
+    .await;
+
+    assert!(written.is_empty());
+    for (id, status, closed_at) in [
+        (ab.id, ClusterStatus::Evicted, Some(ab_at)),
+        (c.id, ClusterStatus::Merged, Some(c_at)),
+        (untouched.id, ClusterStatus::Active, None),
+    ] {
+        let cluster = find_cluster(&repos, id).await;
+        assert_eq!((cluster.status, cluster.closed_at), (status, closed_at));
+        assert_eq!(cluster.version, 1);
+    }
+
+    for txid in ["a", "b", "c"] {
+        assert_eq!(cluster_link(&pool, txid).await, None, "{txid} still linked");
+    }
+    assert_eq!(cluster_link(&pool, "d").await, Some(untouched.id));
+    assert_live_matches_state(&repos, &pool).await;
+}
+
+#[tokio::test]
+async fn write_many_links_a_tx_that_changes_cluster_to_the_one_it_joins() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let ab = insert_cluster(&repos, &["a", "b"]).await;
+    let cde = insert_cluster(&repos, &["c", "d", "e"]).await;
+    let f = insert_cluster(&repos, &["f"]).await;
+    let gh = insert_cluster(&repos, &["g", "h"]).await;
+
+    let written = write_many(
+        &repos,
+        ClusterWrites {
+            new: &[ClusterFixture::new(&["e", "g"]).build_new_cluster()],
+            replaced: &[
+                ClusterReplacement {
+                    current: &ab,
+                    chunks: &[chunk(&["a", "c", "f"], 900, 1200)],
+                    created_at: fixed_time(),
+                },
+                ClusterReplacement {
+                    current: &cde,
+                    chunks: &[chunk(&["d", "b"], 600, 800)],
+                    created_at: fixed_time(),
+                },
+            ],
+            closed: &[
+                ClusterClosure {
+                    current: &f,
+                    status: ClusterStatus::Merged,
+                    closed_at: fixed_time(),
+                },
+                ClusterClosure {
+                    current: &gh,
+                    status: ClusterStatus::Evicted,
+                    closed_at: fixed_time(),
+                },
+            ],
+        },
+    )
+    .await;
+
+    let eg = written
+        .iter()
+        .find(|cluster| cluster.version == 1)
+        .expect("new cluster");
+    for (txid, cluster_id) in [
+        ("a", Some(ab.id)),
+        ("b", Some(cde.id)),
+        ("c", Some(ab.id)),
+        ("d", Some(cde.id)),
+        ("e", Some(eg.id)),
+        ("f", Some(ab.id)),
+        ("g", Some(eg.id)),
+        ("h", None),
+    ] {
+        assert_eq!(cluster_link(&pool, txid).await, cluster_id, "{txid}");
+    }
+    assert_live_matches_state(&repos, &pool).await;
+}
+
+#[derive(QueryableByName)]
+struct StoredRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    content: String,
+}
+
+async fn stored_rows(pool: &DbPool) -> Vec<String> {
+    let mut conn = pool.get().await.expect("conn");
+    diesel::sql_query(
+        "SELECT c::text AS content FROM clusters c \
+         UNION ALL SELECT k::text FROM cluster_chunks k \
+         UNION ALL SELECT t::text FROM transactions t \
+         ORDER BY content",
+    )
+    .load::<StoredRow>(&mut conn)
+    .await
+    .expect("load rows")
+    .into_iter()
+    .map(|row| row.content)
+    .collect()
+}
+
+async fn assert_write_many_refuses(repos: &Repos, pool: &DbPool, stale: &Cluster) {
+    let unchanged = insert_cluster(repos, &["c"]).await;
+    let before = stored_rows(pool).await;
+
+    let written = repos
+        .cluster_membership
+        .write_many(&ClusterWrites {
+            new: &[ClusterFixture::new(&["d"]).build_new_cluster()],
+            replaced: &[ClusterReplacement {
+                current: stale,
+                chunks: &[chunk(&["a"], 500, 400)],
+                created_at: fixed_time(),
+            }],
+            closed: &[ClusterClosure {
+                current: &unchanged,
+                status: ClusterStatus::Evicted,
+                closed_at: fixed_time(),
+            }],
+        })
+        .await
+        .expect("write_many");
+
+    assert!(written.is_none());
+    assert_eq!(stored_rows(pool).await, before);
+}
+
+#[tokio::test]
+async fn write_many_writes_nothing_when_a_cluster_was_closed_since_it_was_read() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let stale = insert_cluster(&repos, &["a", "b"]).await;
+    repos
+        .cluster_membership
+        .confirm_many(&[stale.id], fixed_time(), fixed_time())
+        .await
+        .expect("confirm_many");
+
+    assert_write_many_refuses(&repos, &pool, &stale).await;
+}
+
+#[tokio::test]
+async fn write_many_writes_nothing_when_a_cluster_has_a_newer_version_than_the_one_read() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let stale = insert_cluster(&repos, &["a", "b"]).await;
+    write_many(
+        &repos,
+        ClusterWrites {
+            new: &[],
+            replaced: &[ClusterReplacement {
+                current: &stale,
+                chunks: &[chunk(&["a", "b", "e"], 1500, 1200)],
+                created_at: fixed_time(),
+            }],
+            closed: &[],
+        },
+    )
+    .await;
+
+    assert_write_many_refuses(&repos, &pool, &stale).await;
+}
+
+#[tokio::test]
+async fn write_many_does_not_evict_a_cluster_confirmed_since_it_was_read() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let stale = insert_cluster(&repos, &["a", "b"]).await;
+    repos
+        .cluster_membership
+        .confirm_many(&[stale.id], fixed_time(), fixed_time())
+        .await
+        .expect("confirm_many");
+    let before = stored_rows(&pool).await;
+
+    let written = repos
+        .cluster_membership
+        .write_many(&ClusterWrites {
+            new: &[],
+            replaced: &[],
+            closed: &[ClusterClosure {
+                current: &stale,
+                status: ClusterStatus::Evicted,
+                closed_at: fixed_time(),
+            }],
+        })
+        .await
+        .expect("write_many");
+
+    assert!(written.is_none());
+    assert_eq!(stored_rows(&pool).await, before);
+}
+
+#[tokio::test]
+async fn write_many_writes_nothing_when_one_of_its_clusters_cannot_be_written() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let ab = insert_cluster(&repos, &["a", "b"]).await;
+    let c = insert_cluster(&repos, &["c"]).await;
+    let before = stored_rows(&pool).await;
+
+    let postgres_refuses = "nul \0";
+    let written = repos
+        .cluster_membership
+        .write_many(&ClusterWrites {
+            new: &[ClusterFixture::new(&[postgres_refuses]).build_new_cluster()],
+            replaced: &[ClusterReplacement {
+                current: &ab,
+                chunks: &[chunk(&["a"], 500, 400)],
+                created_at: fixed_time(),
+            }],
+            closed: &[ClusterClosure {
+                current: &c,
+                status: ClusterStatus::Evicted,
+                closed_at: fixed_time(),
+            }],
+        })
+        .await;
+
+    assert!(written.is_err());
+    assert_eq!(stored_rows(&pool).await, before);
+}
+
 #[tokio::test]
 async fn confirming_never_relabels_an_evicted_cluster() {
     let pool = isolated_pool().await;
     let repos = Repos::new(pool.clone());
-    let ab = insert_cluster(&repos, &["a", "b"]).await;
+    let ab = insert_cluster(&repos, &["a", "b"]).await.id;
     repos
         .cluster_membership
         .mark_evicted(&[(ab, OffsetDateTime::now_utc())])

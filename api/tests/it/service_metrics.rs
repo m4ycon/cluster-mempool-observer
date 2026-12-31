@@ -6,6 +6,7 @@ use shared::snapshot::ActiveCluster;
 use testkit::deps::inert_deps;
 use testkit::fixtures::ActiveClusterFixture;
 use testkit::metrics::{assert_no_series, assert_series, capture};
+use testkit::mocks::MockClusterRetriever;
 
 fn cluster_service() -> ClusterService {
     inert_deps().cluster_service()
@@ -70,9 +71,21 @@ fn sync_seconds_records_the_evicted_stage() {
 }
 
 #[test]
-fn sync_seconds_records_the_candidates_stage() {
+fn sync_seconds_records_the_ask_stage() {
     let rendered = capture(async {
         cluster_service()
+            .sync_clusters_for(&["a".into()], &[])
+            .await;
+    });
+    assert_series(&rendered, r#"cluster_sync_seconds_count{stage="ask"} 1"#);
+}
+
+#[test]
+fn sync_seconds_records_the_candidates_stage() {
+    let rendered = capture(async {
+        inert_deps()
+            .with_cluster_retriever(MockClusterRetriever::default())
+            .cluster_service()
             .sync_clusters_for(&["a".into()], &[])
             .await;
     });

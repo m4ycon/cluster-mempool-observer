@@ -1,15 +1,20 @@
+use crate::clients::custom_corepc_client::Batch;
 use crate::clients::rpc_client::RpcClient;
 use crate::error::ObserverError;
 use corepc_client::bitcoin::Txid;
+use corepc_client::client_sync::Error;
 use shared::models::GetMempoolClusterModel;
 use std::future::Future;
 
 pub trait ClusterRetriever: Clone + Send + Sync {
-    /// Fetches the cluster a transaction belongs to via `getmempoolcluster`.
-    fn get_mempool_cluster(
+    /// Fetches the cluster each transaction belongs to via one batch of
+    /// `getmempoolcluster`. The results are in the order of `txids`. The node
+    /// answers one request at a time, so its mempool can change between two
+    /// of them.
+    fn get_mempool_clusters(
         &self,
-        txid: &str,
-    ) -> impl Future<Output = Result<GetMempoolClusterModel, ObserverError>> + Send;
+        txids: &[String],
+    ) -> impl Future<Output = Vec<Result<GetMempoolClusterModel, ObserverError>>> + Send;
 }
 
 #[derive(Clone)]
@@ -24,32 +29,44 @@ impl ClusterRpcRetriever {
 }
 
 impl ClusterRetriever for ClusterRpcRetriever {
-    async fn get_mempool_cluster(
+    async fn get_mempool_clusters(
         &self,
-        txid: &str,
-    ) -> Result<GetMempoolClusterModel, ObserverError> {
-        let txid = txid
-            .parse::<Txid>()
-            .map_err(|e| ObserverError::InvalidParams(e.to_string()))?;
-
-        let response = match self
-            .rpc
-            .call("getmempoolcluster", move |client| {
-                client.get_mempool_cluster(txid)
+        txids: &[String],
+    ) -> Vec<Result<GetMempoolClusterModel, ObserverError>> {
+        let mut batch = Batch::default();
+        let slots: Vec<_> = txids
+            .iter()
+            .map(|txid| {
+                txid.parse::<Txid>()
+                    .map(|txid| batch.get_mempool_cluster(txid))
+                    .map_err(|e| ObserverError::InvalidParams(e.to_string()))
             })
-            .await
-        {
-            Ok(cluster) => cluster,
-            Err(e) => {
-                if e.to_string().contains("Transaction not in mempool") {
-                    return Err(ObserverError::TxNotFoundInMempool(e.to_string()));
-                }
-                return Err(ObserverError::Other(e.to_string()));
-            }
-        };
+            .collect();
 
-        GetMempoolClusterModel::try_from(response)
-            .map_err(|e| ObserverError::FailedToFetch(e.to_string()))
+        let mut replies = self.rpc.call_batch("getmempoolcluster_batch", batch).await;
+
+        slots
+            .into_iter()
+            .map(|slot| {
+                let slot = slot?;
+                let response = replies
+                    .as_mut()
+                    .map_err(|e| e.clone())?
+                    .take(slot)
+                    .map_err(not_found_as_missing)?;
+                GetMempoolClusterModel::try_from(response)
+                    .map_err(|e| ObserverError::FailedToFetch(e.to_string()))
+            })
+            .collect()
+    }
+}
+
+fn not_found_as_missing(e: Error) -> ObserverError {
+    let message = e.to_string();
+    if message.contains("Transaction not in mempool") {
+        ObserverError::TxNotFoundInMempool(message)
+    } else {
+        ObserverError::Other(message)
     }
 }
 

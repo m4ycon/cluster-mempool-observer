@@ -1,15 +1,18 @@
 #![cfg(feature = "db_integration_tests")]
 
 use api::db::models::{ClusterStatus, NewCluster};
-use api::db::schema::clusters;
+use api::db::schema::{cluster_chunks, clusters, transactions};
 use api::db::{ClusterVersionUpdate, DbPool, Repos};
+use api::services::cluster::ClusterService;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel::sql_types::BigInt;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use shared::models::ClusterChunk;
-use testkit::deps::{cluster_service, deps};
+use std::time::{Duration, Instant};
+use testkit::deps::{cluster_service, deps, strict_cluster_service};
 use testkit::fixtures::{ClusterFixture, TX_FEE, TX_WEIGHT, fixed_time, members, seed_txs};
 use testkit::mocks::MockClusterRetriever;
-use testkit::postgres::isolated_pool;
+use testkit::postgres::{autocommit_pool_with_max_size, isolated_pool};
 use time::OffsetDateTime;
 
 #[tokio::test]
@@ -20,15 +23,12 @@ async fn stores_multi_tx_cluster_and_links_member_txs() {
             .with_total_fee_sats(1500)
             .build(),
     ]);
-    let deps = deps(pool).with_cluster_retriever(retriever.clone());
+    let deps = deps(pool).with_cluster_retriever(retriever);
     seed_txs(&deps.repos.transaction, &["a", "b"]).await;
 
     deps.cluster_service()
         .sync_clusters_for(&["a".into(), "b".into()], &[])
         .await;
-
-    // one cluster fetch only, b is covered by a's cluster (dedup)
-    assert_eq!(retriever.clusters_fetched(), vec!["a".to_string()]);
 
     let stored = deps
         .repos
@@ -42,6 +42,8 @@ async fn stores_multi_tx_cluster_and_links_member_txs() {
     assert_eq!(txids, vec!["a".to_string(), "b".to_string()]);
     assert_eq!(stored.total_fee, 1500);
     assert_eq!(stored.total_weight, 2 * TX_WEIGHT);
+    // b is asked about in the same batch, but a's cluster already covers it
+    assert_eq!(stored.version, 1);
 
     // both member txs link to the cluster
     let ids = deps
@@ -413,6 +415,224 @@ async fn upsert_detaches_dropped_member_and_links_new_member() {
         vec![initial.id],
         "newly added member was not linked to the cluster"
     );
+}
+
+fn published_ids(service: &ClusterService<MockClusterRetriever>) -> Vec<i64> {
+    service
+        .get_current_snapshot()
+        .iter()
+        .flat_map(|frame| frame.upserted.iter().map(|cluster| cluster.id))
+        .collect()
+}
+
+#[tokio::test]
+async fn merging_clusters_of_the_same_age_keeps_the_first_one_stored() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let mut ids = Vec::new();
+    for txid in ["b", "a"] {
+        let new = ClusterFixture::new(&[txid]).build_new_cluster();
+        let stored = repos.cluster_membership.insert_with_members(&new).await;
+        ids.push(stored.expect("insert").id);
+    }
+
+    strict_cluster_service(pool, vec![ClusterFixture::new(&["a", "b"]).build()])
+        .sync_clusters_for(&txids(&["a"]), &[])
+        .await;
+
+    let active = repos.cluster.find_active().await.expect("active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, ids[0]);
+}
+
+#[tokio::test]
+async fn two_active_clusters_holding_the_same_tx_end_as_one() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let new = ClusterFixture::new(&["a"]).build_new_cluster();
+        let stored = repos.cluster_membership.insert_with_members(&new).await;
+        ids.push(stored.expect("insert").id);
+    }
+
+    strict_cluster_service(pool, vec![ClusterFixture::new(&["a"]).build()])
+        .sync_clusters_for(&txids(&["a"]), &[])
+        .await;
+
+    let stored = repos.cluster.find_by_ids(&ids).await.expect("load");
+    let status_of = |id| stored.iter().find(|c| c.id == id).map(|c| c.status);
+    assert_eq!(status_of(ids[0]), Some(ClusterStatus::Active));
+    assert_eq!(status_of(ids[1]), Some(ClusterStatus::Merged));
+}
+
+#[tokio::test]
+async fn a_tx_evicted_and_back_in_one_flush_gets_a_new_cluster() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let service = strict_cluster_service(pool, vec![ClusterFixture::new(&["a"]).build()]);
+    service.sync_clusters_for(&txids(&["a"]), &[]).await;
+    let before = repos.cluster.find_active().await.expect("active");
+
+    service
+        .sync_clusters_for(&txids(&["a"]), &txids(&["a"]))
+        .await;
+
+    let evicted = repos
+        .cluster
+        .find_by_ids(&[before[0].id])
+        .await
+        .expect("load");
+    assert_eq!(evicted[0].status, ClusterStatus::Evicted);
+
+    let active = repos.cluster.find_active().await.expect("active");
+    assert_eq!(active.len(), 1);
+    assert_ne!(active[0].id, before[0].id);
+    assert_eq!(members(&active[0]), txids(&["a"]));
+}
+
+#[tokio::test]
+async fn merged_and_evicted_clusters_leave_the_published_snapshot() {
+    let pool = isolated_pool().await;
+    let alone = |txid| ClusterFixture::new(&[txid]).build();
+    let node = MockClusterRetriever::strict(vec![alone("a"), alone("b"), alone("c")]);
+    let service = deps(pool.clone())
+        .with_cluster_retriever(node.clone())
+        .cluster_service();
+
+    service
+        .sync_clusters_for(&txids(&["a", "b", "c"]), &[])
+        .await;
+    assert_eq!(published_ids(&service).len(), 3);
+
+    node.set_clusters(vec![ClusterFixture::new(&["a", "b"]).build()]);
+    service
+        .sync_clusters_for(&txids(&["a"]), &txids(&["c"]))
+        .await;
+
+    let active = Repos::new(pool)
+        .cluster
+        .find_active()
+        .await
+        .expect("active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(published_ids(&service), [active[0].id]);
+}
+
+#[tokio::test]
+async fn an_unchanged_cluster_missing_from_the_snapshot_is_published() {
+    let pool = isolated_pool().await;
+    let repos = Repos::new(pool.clone());
+    let fixture = || ClusterFixture::new(&["a", "b"]);
+    let stored = repos
+        .cluster_membership
+        .insert_with_members(&fixture().build_new_cluster())
+        .await
+        .expect("insert");
+    let service = strict_cluster_service(pool, vec![fixture().build()]);
+    assert!(published_ids(&service).is_empty());
+
+    service.sync_clusters_for(&txids(&["a"]), &[]).await;
+
+    assert_eq!(published_ids(&service), [stored.id]);
+}
+
+#[derive(QueryableByName)]
+struct BlockedCount {
+    #[diesel(sql_type = BigInt)]
+    count: i64,
+}
+
+async fn wait_until_someone_blocks_on(holder: &mut AsyncPgConnection) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        // not pg_stat_activity, which answers the same for a whole transaction
+        let blocked: BlockedCount = diesel::sql_query(
+            "SELECT count(*) AS count FROM pg_locks \
+             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .get_result(holder)
+        .await
+        .expect("poll for a blocked backend");
+        if blocked.count > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nothing blocked on the held row");
+}
+
+#[tokio::test]
+async fn a_cluster_closed_under_a_round_does_not_stop_the_others() {
+    let pool = autocommit_pool_with_max_size(2).await;
+    let repos = Repos::new(pool.clone());
+    let node = MockClusterRetriever::strict(vec![
+        ClusterFixture::new(&["round-a"]).build(),
+        ClusterFixture::new(&["round-b"]).build(),
+    ]);
+    let service = deps(pool.clone())
+        .with_cluster_retriever(node.clone())
+        .cluster_service();
+
+    let both = txids(&["round-a", "round-b"]);
+    service.sync_clusters_for(&both, &[]).await;
+    let closing = repos.cluster.find_by_txid("round-a").await;
+    let closing = closing.expect("query").expect("stored").id;
+
+    let mut other = pool.get().await.expect("conn");
+    diesel::sql_query("BEGIN")
+        .execute(&mut other)
+        .await
+        .expect("begin");
+    diesel::update(clusters::table.find(closing))
+        .set((
+            clusters::status.eq(ClusterStatus::Confirmed),
+            clusters::closed_at.eq(fixed_time()),
+        ))
+        .execute(&mut other)
+        .await
+        .expect("close");
+    diesel::update(cluster_chunks::table.filter(cluster_chunks::cluster_id.eq(closing)))
+        .set(cluster_chunks::live.eq(false))
+        .execute(&mut other)
+        .await
+        .expect("retire chunks");
+
+    node.set_clusters(vec![
+        ClusterFixture::new(&["round-a", "round-a2"]).build(),
+        ClusterFixture::new(&["round-b", "round-b2"]).build(),
+    ]);
+
+    tokio::join!(service.sync_clusters_for(&both, &[]), async {
+        wait_until_someone_blocks_on(&mut other).await;
+        diesel::sql_query("COMMIT")
+            .execute(&mut other)
+            .await
+            .expect("commit");
+    });
+
+    let closed = repos.cluster.find_by_ids(&[closing]).await.expect("load");
+    let grown = repos.cluster.find_by_txid("round-b2").await.expect("query");
+
+    diesel::delete(transactions::table.filter(transactions::txid.like("round-%")))
+        .execute(&mut other)
+        .await
+        .expect("cleanup transactions rows");
+    diesel::delete(cluster_chunks::table)
+        .execute(&mut other)
+        .await
+        .expect("cleanup cluster_chunks rows");
+    diesel::delete(clusters::table)
+        .execute(&mut other)
+        .await
+        .expect("cleanup clusters rows");
+
+    assert_eq!(closed[0].status, ClusterStatus::Confirmed);
+    assert_eq!(closed[0].version, 1, "wrote over a closed cluster");
+    assert_eq!(members(&closed[0]), txids(&["round-a"]));
+
+    let grown = grown.expect("written on its own once the round was refused");
+    assert_eq!(grown.version, 2);
 }
 
 #[tokio::test]
