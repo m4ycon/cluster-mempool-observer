@@ -433,7 +433,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "Resync stage p95",
-      "description": "Stages with no work are skipped, so a missing line means an idle pipeline rather than a broken timer.",
+      "description": "Stages with no work are skipped, so a missing line means an idle pipeline rather than a broken timer. The ask stage runs beside the mempool ledger's flush, so the two do not add up.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

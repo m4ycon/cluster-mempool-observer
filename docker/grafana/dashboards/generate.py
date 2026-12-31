@@ -524,7 +524,11 @@ overview.table(
         ("watcher_poll_seconds", "watcher poll", "subject"),
     ],
     slow=NODE,
-    description="RPC rows include failed calls: the time was spent either way.",
+    description=(
+        "RPC rows include failed calls: the time was spent either way. "
+        "getmempoolcluster_batch and getrawtransaction+getmempoolentry are "
+        "batches of up to 100 txs in one round trip, timed as a whole."
+    ),
     h=8,
 )
 overview.table(
@@ -817,7 +821,7 @@ clusters.graph(
     "Resync stage p95",
     [(p95_graph("cluster_sync_seconds", ["stage"]), "{{stage}}")],
     unit="s",
-    description="Stages with no work are skipped, so a missing line means an idle pipeline rather than a broken timer.",
+    description="Stages with no work are skipped, so a missing line means an idle pipeline rather than a broken timer. The ask stage runs beside the mempool ledger's flush, so the two do not add up.",
     x=0,
 )
 clusters.graph(
@@ -884,7 +888,11 @@ observer.table(
         ("watcher_poll_seconds", "watcher poll", "subject"),
     ],
     slow=NODE,
-    description="RPC rows include failed calls: the time was spent either way.",
+    description=(
+        "RPC rows include failed calls: the time was spent either way. "
+        "getmempoolcluster_batch and getrawtransaction+getmempoolentry are "
+        "batches of up to 100 txs in one round trip, timed as a whole."
+    ),
     h=8,
 )
 observer.table(
@@ -904,6 +912,7 @@ observer.graph(
 observer.rate_graph(
     "RPC errors",
     [("sum by (method) (rate(rpc_call_errors_total[5m]))", "{{method}}")],
+    description="A batch counts each failed request in it under the request's own method, so one batch that fails whole adds as many errors as it had requests.",
     x=12,
 )
 observer.row("Watchers")

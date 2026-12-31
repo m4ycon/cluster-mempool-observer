@@ -1012,7 +1012,7 @@
       "id": 8,
       "type": "table",
       "title": "Node calls -- budget 2s",
-      "description": "RPC rows include failed calls: the time was spent either way.",
+      "description": "RPC rows include failed calls: the time was spent either way. getmempoolcluster_batch and getrawtransaction+getmempoolentry are batches of up to 100 txs in one round trip, timed as a whole.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
